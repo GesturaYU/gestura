@@ -2,8 +2,8 @@
 
 Jira: GES-76. State on 28 November 2026 (end of Sprint 4).
 
-This page holds the implementation risk register and a draft mapping of the Sprint 4 stories to technical items.
-The components and their data interfaces are described in [`architecture-overview.md`](architecture-overview.md).
+This page holds the implementation risk register, a draft mapping of the Sprint 4 stories to technical items, and
+questions for the advisor about that mapping. The components and their data interfaces are described in [`architecture-overview.md`](architecture-overview.md).
 
 ## 1. Risk register
 
@@ -42,7 +42,7 @@ component it builds and to the identifiers the Statement of Work already uses: d
 | GES-73 | Document the recording protocol and consent handling | Efecan Cengiz | Private dataset (procedure and consent) | Initial D6; UC20; FR-20, FR-21 | Done |
 | GES-74 | Define leakage-safe CSI evaluation splits and required metadata | Mustafa Batu Demir | Evaluation (design only) | D7 design; F5.1; UC22 design; NFR-01 to NFR-04 | Done |
 | GES-75 | Write and execute an initial Sprint 4 acquisition test plan | Mert Aydul | All acquisition components | D10; F5.1; FR-01 to FR-06, FR-18 to FR-21 | Done |
-| GES-76 | Draft the implementation risk list, architecture overview and technical-item mapping | Sadıkhan Görmüş | All components | D12 | In Progress |
+| GES-76 | Draft the implementation risk list, architecture overview and technical-item mapping | Sadıkhan Görmüş | All components | D12 | In Review |
 | GES-77 to GES-79 | Retrospective actions | Sadıkhan Görmüş | Team process | None (process work) | GES-77 In Progress; GES-78, GES-79 To Do |
 
 If the course asks for a tree, the same mapping can follow the five system parts of the SoW:
@@ -57,3 +57,10 @@ If the course asks for a tree, the same mapping can follow the five system parts
 - **Part 5, Evaluation infrastructure (D6, D7)**
   - F5.1 Versioned dataset and held-out splits: GES-74, GES-75
 - **Cross-cutting:** D10 test plan and results: GES-75. D12 source code with setup instructions: GES-68, GES-76
+
+## 3. Questions for the advisor
+
+1. **Technical items:** What format does the course expect, for example a Technical Tree with TIDs? Can the
+   identifiers already in the SoW (D, F, UC, FR, NFR) serve as technical items?
+2. **Jira:** From Sprint 5 on, should each story carry its technical item, for example as a label, so that the
+   mapping does not have to be rebuilt every sprint?

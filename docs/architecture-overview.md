@@ -4,8 +4,8 @@ Jira: GES-76. State on 28 November 2026 (end of Sprint 4): `main` at 22ce92c, pl
 
 This page shows the parts of Gestura, the data that passes between them, and which parts are built. The data
 formats are defined in [`csi-session-contract-v1.md`](csi-session-contract-v1.md) (schema 1.0.0); this page only
-points to them. The risk register and the mapping of Jira stories to technical items are in
-[`implementation-risks.md`](implementation-risks.md).
+points to them. The risk register, the mapping of Jira stories to technical items and the questions for the advisor
+are in [`implementation-risks.md`](implementation-risks.md).
 
 ## Diagram
 
