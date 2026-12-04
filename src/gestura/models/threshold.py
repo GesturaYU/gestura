@@ -67,7 +67,10 @@ def window_features(x, rate_hz):
         raise ValueError(f"window of {length / rate_hz:.2f} s is too short for the "
                          f"{FREQ_BAND_HZ[0]}-{FREQ_BAND_HZ[1]} Hz band")
 
-    gain = x.mean(axis=2, keepdims=True)
+    with np.errstate(over="ignore"):
+        gain = x.mean(axis=2, keepdims=True)
+    if not np.all(np.isfinite(gain)):
+        raise ValueError("amplitude values are too large to average")
     if np.any(gain <= 0):
         raise ValueError("the mean amplitude of every packet must be positive")
     z = x / gain

@@ -202,3 +202,11 @@ def test_dominant_frequency_is_measured_to_a_tenth_of_a_hertz(freq_hz, rate_hz, 
     x = 10.0 + np.outer(2.0 * np.sin(2 * np.pi * freq_hz * t), weights) + rng.normal(0, 0.05, (t.size, 60))
     _, dominant, _ = window_features(x[None], rate_hz)
     assert abs(dominant[0] - freq_hz) <= 0.1
+
+
+def test_values_too_large_to_average_give_a_clear_error():
+    # Finite but so large that the packet mean overflows; must not silently look like a flat window.
+    rec, x = _fitted_and_test_windows()
+    x[0, 10, :] = 1e307
+    with pytest.raises(ValueError, match="too large"):
+        rec.predict(x)
