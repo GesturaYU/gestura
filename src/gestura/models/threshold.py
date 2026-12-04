@@ -26,6 +26,7 @@ import numpy as np
 CLASS_LABELS = ("push", "slow_wave", "fast_wave", "no_gesture")
 
 FREQ_BAND_HZ = (0.3, 6.0)  # waves are about 1 Hz (slow) and 3 Hz (fast)
+FREQ_STEP_HZ = 0.05  # grid on which the dominant frequency is read
 REFINE_ROUNDS = 3
 FLAT_STRENGTH = 1e-9  # below this the window has no fluctuation (rounding level)
 
@@ -83,8 +84,13 @@ def window_features(x, rate_hz):
     crossings = np.count_nonzero(np.diff(np.signbit(pc1), axis=1), axis=1)
     zcr = crossings / duration_s
 
-    power = np.abs(np.fft.rfft(pc1, axis=1)) ** 2
-    dominant = freqs[band][np.argmax(power[:, band], axis=1)]
+    # A plain FFT has 1/window bins (0.33 Hz for 3 s), too coarse between slow (~1 Hz) and fast
+    # (~3 Hz) waves. A Hann window and zero padding read the peak on a FREQ_STEP_HZ grid.
+    n_fft = int(2 ** np.ceil(np.log2(max(length, rate_hz / FREQ_STEP_HZ))))
+    fine = np.fft.rfftfreq(n_fft, d=1.0 / rate_hz)
+    fine_band = (fine >= FREQ_BAND_HZ[0]) & (fine <= FREQ_BAND_HZ[1])
+    power = np.abs(np.fft.rfft(pc1 * np.hanning(length), n=n_fft, axis=1)) ** 2
+    dominant = fine[fine_band][np.argmax(power[:, fine_band], axis=1)]
     return zcr, dominant, strength
 
 

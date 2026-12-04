@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from gestura.app.collection.session_files import CLASS_LABELS as RECORDED_LABELS
-from gestura.models.threshold import CLASS_LABELS, ThresholdRecognizer, macro_f1
+from gestura.models.threshold import CLASS_LABELS, ThresholdRecognizer, macro_f1, window_features
 
 from synthetic import RATE_HZ, make_set
 
@@ -191,3 +191,14 @@ def test_complex_csi_instead_of_amplitude_gives_a_clear_error():
     rec, x = _fitted_and_test_windows()
     with pytest.raises(ValueError, match="amplitude"):
         rec.predict(x.astype(complex))
+
+
+@pytest.mark.parametrize("freq_hz, rate_hz, window_s", [(1.17, 50.0, 3.0), (2.83, 50.0, 3.0), (1.25, 100.0, 2.0)])
+def test_dominant_frequency_is_measured_to_a_tenth_of_a_hertz(freq_hz, rate_hz, window_s):
+    # A plain FFT has 1/window_s bins (0.33 Hz for 3 s); these frequencies lie between two bins.
+    rng = np.random.default_rng(30)
+    t = np.arange(int(rate_hz * window_s)) / rate_hz
+    weights = rng.uniform(0.5, 1.5, 60)
+    x = 10.0 + np.outer(2.0 * np.sin(2 * np.pi * freq_hz * t), weights) + rng.normal(0, 0.05, (t.size, 60))
+    _, dominant, _ = window_features(x[None], rate_hz)
+    assert abs(dominant[0] - freq_hz) <= 0.1
