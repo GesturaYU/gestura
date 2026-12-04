@@ -1,0 +1,15 @@
+{
+  "link": {"channel": 11, "bandwidth": 0, "secondary_channel": 0, "stbc": 0},
+  "sender": {"board_id": "B1", "firmware_commit": "<sender firmware commit>", "configured_packet_rate_hz": 100},
+  "receivers": [
+    {"receiver_id": "rx1", "board_id": "B2", "usb_serial_number": "<USB serial number of B2>",
+     "firmware_commit": "<receiver firmware commit>", "gain_setting": "forced_after_100_packets"}
+  ],
+  "placement": {
+    "description": "<coded description, no address>",
+    "sender_height_m": 0.75,
+    "receivers": {
+      "rx1": {"distance_from_sender_m": 1.0, "height_m": 0.75, "antenna_orientation": "facing_sender"}
+    }
+  }
+}

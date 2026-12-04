@@ -1,0 +1,174 @@
+"""GES-80: the recording flow with the host reader, through fake serial ports (no boards).
+
+A feeder thread writes receiver output (optional header row, then CSI_DATA records at a steady
+rate) into a fake port that the reader reads with its own thread, as with a real receiver.
+"""
+import argparse
+import json
+import os
+import queue
+import random
+import threading
+import time
+
+import pytest
+
+from gestura.acquisition.reader.fake_receiver import HEADER, synthetic_line
+from gestura.acquisition.reader.reader import LinkConfig, ReceiverSpec, SessionStartError
+from gestura.app.collection.alignment import check_alignment
+from gestura.app.collection.flow import AutoUI, FlowConfig, FlowError, RealClock
+from gestura.app.collection.record_session import (REPO_ROOT, load_setup, main, record)
+from gestura.app.collection.sources import ReaderSource
+from gestura.app.collection.trial_plan import make_trial_plan
+from gestura.dataset.validate import validate_session
+
+SERIAL = "TEST-B2"
+RATE_HZ = 120.0
+FAST = FlowConfig(trial_s=0.3, lead_in_s=0.05, rest_s=0.1, signal_check_s=0.5, warmup_timeout_s=5)
+EXAMPLE_SETUP = os.path.join(REPO_ROOT, "src", "gestura", "app", "collection",
+                             "recording-setup.example.json")
+
+
+class FeedPort:
+    """A transport fed by a thread: like a receiver that keeps sending until stopped."""
+
+    def __init__(self, header=True, skip_every=0, rate_hz=RATE_HZ):
+        self._queue = queue.Queue()
+        self._stop = threading.Event()
+        self.closed = False
+        self._thread = threading.Thread(target=self._feed, args=(header, skip_every, rate_hz), daemon=True)
+        self._thread.start()
+
+    def _feed(self, header, skip_every, rate_hz):
+        rng = random.Random(1)
+        if header:  # the receiver boots as the port opens (macOS)
+            self._queue.put(b"I (612) csi_recv_ab: ================ CSI RECV ================\n")
+            self._queue.put((HEADER + "\n").encode())
+        start, sent = time.monotonic(), 0
+        while not self._stop.is_set():
+            due = int((time.monotonic() - start) * rate_hz)
+            lines = []
+            while sent < due:
+                sent += 1
+                if not (skip_every and sent % skip_every == 0):
+                    lines.append(synthetic_line(sent, sent * 8000, rng=rng) + "\n")
+            if lines:
+                self._queue.put("".join(lines).encode())
+            time.sleep(0.002)
+
+    def read(self, max_bytes):
+        if self.closed:
+            raise OSError("port closed")
+        try:
+            return self._queue.get(timeout=0.01)
+        except queue.Empty:
+            return b""
+
+    def close(self):
+        self.closed = True
+        self._stop.set()
+
+
+def _setup(tmp_path):
+    data = json.loads(open(EXAMPLE_SETUP, encoding="utf-8").read())
+    data["sender"]["firmware_commit"] = "abc1234"
+    data["receivers"][0].update(usb_serial_number=SERIAL, firmware_commit="abc1234")
+    data["placement"]["description"] = "test room, synthetic receiver"
+    path = tmp_path / "setup.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def _args(out):
+    return argparse.Namespace(participant="P2", room="R3", room_type="residential", room_role="dataset",
+                              other_people=1, recorder_in_room=True, out=str(out))
+
+
+def _record(tmp_path, port=None, ports=None, plan_counts=None):
+    setup, specs, link = load_setup(_setup(tmp_path))
+    ports = {SERIAL: ["COM9"]} if ports is None else ports
+    port = port or FeedPort()
+    notices = []
+
+    def make_source(folder):
+        return ReaderSource(folder, specs, link, notify=notices.append,
+                            resolver=lambda: ports, opener=lambda device: port)
+
+    plan = make_trial_plan(random.Random(3), counts=plan_counts or
+                           {"push": 1, "slow_wave": 1, "fast_wave": 1, "no_gesture": 1})
+    try:
+        return record(_args(tmp_path / "dataset"), RealClock(), AutoUI(), lambda f, ms: None, FAST,
+                      plan=plan, setup=setup, make_source=make_source, version="test abc1234")
+    finally:
+        port.close()
+
+
+def test_session_with_a_receiver_writes_final_metrics_and_passes_the_validator(tmp_path):
+    folder, session, trials, log = _record(tmp_path)
+    assert sorted(os.listdir(folder)) == ["events.ndjson", "receivers", "session.json", "trials.csv"]
+    assert os.listdir(os.path.join(folder, "receivers")) == ["rx1.ndjson"]
+
+    saved = json.loads(open(os.path.join(folder, "session.json"), encoding="utf-8").read())
+    assert saved["receivers"][0]["transport_port"] == "COM9"
+    assert saved["receivers"][0]["channel"] == 11 and saved["receivers"][0]["bandwidth_mhz"] == 20
+    check = saved["signal_check"]["receivers"]["rx1"]
+    assert saved["signal_check"]["passed"] and check["estimated_loss_percent"] == 0.0
+    pm = saved["packet_metrics"]["rx1"]
+    assert pm["provisional"] is False
+    assert pm["missing_ids"] == 0 and pm["estimated_loss_percent"] == 0.0
+    assert pm["measured_packet_rate_hz"] > 80
+
+    assert len(trials) == 4
+    assert check_alignment(trials, log, ["rx1"], pm["measured_packet_rate_hz"]) == []
+    report = validate_session(folder)
+    assert report.passed, [str(f) for f in report.findings]
+
+
+def test_without_a_header_the_warm_up_counts_from_the_session_start(tmp_path):
+    # Windows: opening the port does not reset the receiver, so no header row arrives.
+    _, _, trials, log = _record(tmp_path, port=FeedPort(header=False))
+    assert not any(e.kind == "header" for e in log)
+    records = sorted(e.host_monotonic_ns for e in log if e.kind == "record")
+    assert trials[0].cue_start_monotonic_ns > records[99]
+
+
+def test_signal_check_fails_when_loss_is_five_percent_or_more(tmp_path):
+    with pytest.raises(FlowError, match="Signal check failed"):
+        _record(tmp_path, port=FeedPort(skip_every=10))  # 10 % of the ids never arrive
+    folder = next((tmp_path / "dataset" / "sessions").iterdir())
+    saved = json.loads((folder / "session.json").read_text(encoding="utf-8"))
+    assert saved["signal_check"]["passed"] is False
+    assert saved["signal_check"]["receivers"]["rx1"]["estimated_loss_percent"] >= 5
+    assert saved["packet_metrics"]["rx1"]["provisional"] is False
+    assert not (folder / "trials.csv").exists()
+
+
+def test_a_missing_receiver_stops_before_the_session_folder_is_created(tmp_path):
+    with pytest.raises(SessionStartError, match="receiver not connected"):
+        _record(tmp_path, ports={})
+    assert not (tmp_path / "dataset").exists()
+
+
+def test_reader_events_are_shown_to_the_recorder(tmp_path):
+    notices = []
+    source = ReaderSource(tmp_path, [ReceiverSpec("rx1", "B2", SERIAL)], LinkConfig(), notify=notices.append,
+                          resolver=lambda: {}, opener=None)
+    source._on_event({"receiver_id": "rx1", "kind": "receiver_disconnected", "host_monotonic_ns": 5})
+    source._on_event({"receiver_id": "rx1", "kind": "receiver_reconnected", "host_monotonic_ns": 9})
+    assert len(notices) == 2 and "disconnected" in notices[0]
+    assert [e.kind for e in source.poll()] == ["header"]  # warm-up starts again after a reconnect
+
+
+def test_example_setup_file_is_complete():
+    setup, specs, link = load_setup(EXAMPLE_SETUP)
+    assert [s.receiver_id for s in specs] == ["rx1"]
+    assert setup["sender"]["channel"] == link.channel == 11
+    assert setup["receivers"][0]["bandwidth_mhz"] == 20
+
+
+def test_cli_needs_a_setup_and_an_output_outside_the_repository(tmp_path):
+    common = ["--participant", "P1", "--room", "R1", "--room-type", "campus", "--other-people", "1"]
+    with pytest.raises(SystemExit):
+        main(common + ["--out", str(tmp_path)])  # no --setup
+    with pytest.raises(SystemExit):
+        main(common + ["--setup", EXAMPLE_SETUP, "--out", os.path.join(REPO_ROOT, "data", "x")])

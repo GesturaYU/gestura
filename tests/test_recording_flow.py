@@ -77,6 +77,28 @@ def test_signal_check_fails_below_80_packets_per_second():
     assert result["receivers"]["rx1"]["packet_rate_hz"] == pytest.approx(50.0, abs=0.2)
 
 
+def test_signal_check_fails_at_five_percent_loss_or_more():
+    clock = FakeClock()
+    source = SyntheticSource(["rx1"], clock, rate_hz=90.0, skip_ids=range(0, 100_000, 20))  # 5 % lost
+    source.start()
+    log = []
+    wait_for_warmup(source, clock, FlowConfig(), log)
+    result = run_signal_check(source, clock, FlowConfig(), log)
+    assert result["receivers"]["rx1"]["packet_rate_hz"] >= 80
+    assert result["receivers"]["rx1"]["estimated_loss_percent"] == pytest.approx(5.0, abs=0.6)
+    assert result["passed"] is False
+
+
+def test_warm_up_starts_again_after_a_header():
+    clock = FakeClock()
+    source = SyntheticSource(["rx1"], clock)
+    source.start()
+    log = []
+    wait_for_warmup(source, clock, FlowConfig(), log)
+    header = next(e.host_monotonic_ns for e in log if e.kind == "header")
+    assert sum(1 for e in log if e.kind == "record" and e.host_monotonic_ns > header) >= 100
+
+
 def test_a_silent_receiver_stops_the_session_before_any_trial():
     clock = FakeClock()
     source = SyntheticSource(["rx1", "rx2"], clock, silent={"rx2"})

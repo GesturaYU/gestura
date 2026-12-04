@@ -1,31 +1,40 @@
-"""Record one cued-trial session (GES-71).
+"""Record one cued-trial session (GES-71, real receivers GES-80).
+
+With real receivers (one or two), into the private dataset folder outside the repository:
+
+    python -m gestura.app.collection.record_session --setup <room setup>.json \
+        --out "<private folder>/Gestura CSI Recordings" --participant P1 --room R1 \
+        --room-type campus --other-people 1 --recorder-in-room
 
 Dry run without boards (test data, written under data/dry_runs/, ignored by git):
 
     python -m gestura.app.collection.record_session --dry-run --participant P1 --room R1 \
         --room-type campus --other-people 1 --recorder-in-room
 
-Add --auto to answer every prompt automatically and skip the waiting (a fast check of the
-files). Recording from real receivers needs the host reader (GES-69) and is added once it is
-merged.
+Add --auto to a dry run to answer every prompt automatically and skip the waiting.
 """
 import argparse
+import json
 import os
 import subprocess
 import sys
 from datetime import datetime, timezone
 
+from gestura.acquisition.reader.reader import LinkConfig, ReceiverSpec, SessionStartError
 from gestura.app.collection.alignment import check_alignment
 from gestura.app.collection.flow import (AutoUI, ConsoleUI, FakeClock, FlowConfig, FlowError,
                                          RealClock, run_signal_check, run_trials, wait_for_warmup)
 from gestura.app.collection.session_files import (new_session, session_dir, to_rfc3339,
                                                   write_session_json, write_trials_csv)
-from gestura.app.collection.sources import SyntheticSource
+from gestura.app.collection.sources import ReaderSource, SyntheticSource
 from gestura.app.collection.trial_plan import make_trial_plan
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
 DRY_RUN_ROOT = os.path.join(REPO_ROOT, "data", "dry_runs")
 SYNTHETIC_RATE_HZ = 90.0  # what GES-68 measured on the real boards
+# Python before 3.13 on Windows returns time.monotonic_ns() in about 15 ms steps (Sprint 4 test
+# plan, C9), too coarse to match 3 s cue windows to packets at about 90 packets/s.
+MIN_WINDOWS_PYTHON = (3, 13)
 
 SYNTHETIC_SETUP = {
     "sender": {"board_id": "B1", "firmware_commit": "synthetic", "channel": 11,
@@ -38,32 +47,95 @@ SYNTHETIC_SETUP = {
                                         "antenna_orientation": "facing_sender"}}},
 }
 
+BANDWIDTH_MHZ = {0: 20, 1: 40}  # raw wire `bandwidth` -> bandwidth_mhz in session.json
+
 
 def tool_version():
+    """Short commit of the code that records, with -dirty if it has uncommitted changes."""
     try:
-        out = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=REPO_ROOT,
-                             capture_output=True, text=True, check=True)
-        return out.stdout.strip()
+        commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=REPO_ROOT,
+                                capture_output=True, text=True, check=True).stdout.strip()
+        dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=REPO_ROOT,
+                               capture_output=True, text=True, check=True).stdout.strip()
+        return commit + ("-dirty" if dirty else "")
     except Exception:
         return "unknown"
 
 
-def record(args, clock, ui, beep, cfg, plan=None):
-    """Run one session and return (session folder, session dict, trials, packet events)."""
+def load_setup(path):
+    """Read a room setup file (see recording-setup.example.json).
+
+    Return the sender, receivers and placement for session.json, the reader's receiver specs and
+    the expected link settings. Channel and bandwidth come from `link`, so every board in
+    session.json has the settings the reader checks on each record.
+    """
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    for key in ("link", "sender", "receivers", "placement"):
+        if key not in data:
+            raise ValueError(f"{path}: '{key}' is missing")
+    link = LinkConfig(**data["link"])
+    if link.bandwidth not in BANDWIDTH_MHZ:
+        raise ValueError(f"{path}: link.bandwidth must be 0 (20 MHz) or 1 (40 MHz)")
+    board = {"channel": link.channel, "bandwidth_mhz": BANDWIDTH_MHZ[link.bandwidth]}
+    receivers = data["receivers"]
+    if not isinstance(receivers, list) or not 1 <= len(receivers) <= 2:
+        raise ValueError(f"{path}: 'receivers' must list one or two receivers")
+    keys = ("receiver_id", "board_id", "usb_serial_number", "firmware_commit", "gain_setting")
+    for r in receivers:
+        missing = [k for k in keys if not r.get(k)]
+        if missing:
+            raise ValueError(f"{path}: receiver {r.get('receiver_id', '?')} lacks {', '.join(missing)}")
+    sender = {**data["sender"], **board}
+    setup = {
+        "sender": {k: sender.get(k) for k in ("board_id", "firmware_commit", "channel",
+                                              "bandwidth_mhz", "configured_packet_rate_hz")},
+        "receivers": [{"receiver_id": r["receiver_id"], "board_id": r["board_id"],
+                       "usb_serial_number": r["usb_serial_number"], "transport_port": None,
+                       "firmware_commit": r["firmware_commit"], **board,
+                       "gain_setting": r["gain_setting"]} for r in receivers],
+        "placement": data["placement"],
+    }
+    specs = [ReceiverSpec(r["receiver_id"], r["board_id"], r["usb_serial_number"]) for r in receivers]
+    return setup, specs, link
+
+
+def _inside(path, root):
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    return os.path.commonpath([path, root]) == root
+
+
+def record(args, clock, ui, beep, cfg, plan=None, setup=None, make_source=None, version=None):
+    """Run one session and return (session folder, session dict, trials, packet events).
+
+    Without `make_source` it is a dry run with synthetic receivers. `make_source(folder)` returns
+    a source for real receivers (ReaderSource): its receivers are checked before the session
+    folder is created, and its packet metrics are written to session.json at the end.
+    """
+    setup = setup or SYNTHETIC_SETUP
+    version = version or f"dry-run {tool_version()}"
     session = new_session(clock.utc_now(), args.participant, args.room, args.room_type,
-                          args.room_role, SYNTHETIC_SETUP, args.other_people,
-                          args.recorder_in_room, f"dry-run {tool_version()}")
+                          args.room_role, setup, args.other_people, args.recorder_in_room, version)
     folder = session_dir(args.out, session)
+    receiver_ids = [r["receiver_id"] for r in session["receivers"]]
+    if make_source is None:
+        source = SyntheticSource(receiver_ids, clock, rate_hz=SYNTHETIC_RATE_HZ)
+    else:
+        source = make_source(folder)
+        source.check()  # fails before anything is written if a receiver is missing
     os.makedirs(folder, exist_ok=False)
     json_path = os.path.join(folder, "session.json")
     trials_path = os.path.join(folder, "trials.csv")
     write_session_json(json_path, session)
 
-    source = SyntheticSource([r["receiver_id"] for r in session["receivers"]], clock,
-                             rate_hz=SYNTHETIC_RATE_HZ)
     log, trials = [], []
     source.start()
     try:
+        if hasattr(source, "receivers_info"):
+            ports = source.receivers_info()
+            for r in session["receivers"]:
+                r["transport_port"] = ports[r["receiver_id"]]
+            write_session_json(json_path, session)
         ui.show("Waiting for the receiver gain warm-up ...")
         wait_for_warmup(source, clock, cfg, log)
         ui.show(f"Signal check ({cfg.signal_check_s:g} s): keep still, hands outside the line.")
@@ -77,15 +149,25 @@ def record(args, clock, ui, beep, cfg, plan=None):
                             on_trial=lambda done: write_trials_csv(trials_path, done))
     finally:
         source.stop()
+        log.extend(source.poll())
         session["end_time_utc"] = to_rfc3339(clock.utc_now())
+        if hasattr(source, "packet_metrics"):
+            session["packet_metrics"] = source.packet_metrics()  # final: provisional false
         write_session_json(json_path, session)
     return folder, session, trials, log
+
+
+def _check_python():
+    if sys.platform == "win32" and sys.version_info < MIN_WINDOWS_PYTHON:
+        sys.exit(f"Python {sys.version_info.major}.{sys.version_info.minor} on Windows gives host "
+                 "timestamps in about 15 ms steps. Record with Python 3.13 or newer.")
 
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--dry-run", action="store_true", help="use synthetic receivers (test data)")
     p.add_argument("--auto", action="store_true", help="no prompts, no waiting (dry run only)")
+    p.add_argument("--setup", help="room setup file: link, sender, receivers, placement (real receivers)")
     p.add_argument("--participant", required=True, help="P1-P5")
     p.add_argument("--room", required=True, help="R1, R2, ... from the private room list")
     p.add_argument("--room-type", required=True, choices=["residential", "campus"])
@@ -93,13 +175,31 @@ def main(argv=None):
     p.add_argument("--other-people", type=int, required=True,
                    help="people in the room besides the participant, recorder included")
     p.add_argument("--recorder-in-room", action="store_true")
-    p.add_argument("--out", default=DRY_RUN_ROOT, help="dataset root (default: data/dry_runs)")
+    p.add_argument("--out", help="dataset root; a dry run defaults to data/dry_runs, a real session "
+                                 "needs the private storage folder outside the repository")
     args = p.parse_args(argv)
 
-    if not args.dry_run:
-        sys.exit("Recording from real receivers needs the GES-69 host reader. Use --dry-run until it is merged.")
-
     cfg = FlowConfig()
+    setup = make_source = version = None
+    if args.dry_run:
+        if args.setup:
+            p.error("--setup is for real receivers; a dry run uses synthetic receivers")
+        args.out = args.out or DRY_RUN_ROOT
+    else:
+        if args.auto:
+            p.error("--auto is only for a dry run")
+        if not (args.setup and args.out):
+            p.error("a real session needs --setup and --out (or use --dry-run)")
+        if _inside(args.out, REPO_ROOT):
+            p.error("--out is inside the repository; real recordings go to the private storage "
+                    "folder outside it (contract Section 4)")
+        _check_python()
+        try:
+            setup, specs, link = load_setup(args.setup)
+        except (OSError, ValueError, TypeError) as e:
+            sys.exit(f"Setup file: {e}")
+        version = tool_version()
+
     if args.auto:
         # Fast run: the fake clock starts at the real time, so session IDs stay unique.
         clock = FakeClock(start_utc=datetime.now(timezone.utc))
@@ -107,21 +207,53 @@ def main(argv=None):
     else:
         from gestura.acquisition.bip import beep
         clock, ui = RealClock(), ConsoleUI()
+    if not args.dry_run:
+        def make_source(folder):
+            return ReaderSource(folder, specs, link, notify=ui.show)
+
     try:
-        folder, session, trials, log = record(args, clock, ui, beep, cfg)
+        folder, session, trials, log = record(args, clock, ui, beep, cfg, setup=setup,
+                                              make_source=make_source, version=version)
+    except SessionStartError as e:
+        sys.exit(f"Receivers: {e}")
+    except ModuleNotFoundError as e:
+        sys.exit(f"{e.name} is not installed; run: python -m pip install -r requirements.txt")
     except (FlowError, ValueError) as e:
         sys.exit(f"Stopped: {e}")
     except KeyboardInterrupt:
         sys.exit("Stopped by the recorder; the trials so far are kept.")
+    return report(args, folder, session, trials, log)
 
-    problems = check_alignment(trials, log, [r["receiver_id"] for r in session["receivers"]],
-                               SYNTHETIC_RATE_HZ)
-    print(f"\nDRY RUN (test data, not a participant recording): {folder}")
+
+def report(args, folder, session, trials, log):
+    """Print the session summary, the alignment check and, for real receivers, the validator."""
+    receiver_ids = [r["receiver_id"] for r in session["receivers"]]
+    if args.dry_run:
+        print(f"\nDRY RUN (test data, not a participant recording): {folder}")
+        rate = SYNTHETIC_RATE_HZ
+    else:
+        print(f"\nSession {session['session_id']}: {folder}")
+        rates = [m["measured_packet_rate_hz"] for m in session["packet_metrics"].values()]
+        rate = min((r for r in rates if r), default=SYNTHETIC_RATE_HZ)
+        for rid, m in session["packet_metrics"].items():
+            print(f"{rid}: {m['measured_packet_rate_hz']} packets/s, loss {m['estimated_loss_percent']} % "
+                  f"({m['missing_ids']} of {m['expected_ids']} ids missing), disconnects "
+                  f"{len(m['disconnect_intervals'])}, sender restarts {m['sender_restarts']}")
     print(f"{len(trials)} trials, {sum(t.failed for t in trials)} marked failed.")
+    problems = check_alignment(trials, log, receiver_ids, rate)
     print("Label/timestamp alignment: " + ("OK" if not problems else "PROBLEMS"))
     for line in problems:
         print("  " + line)
-    return 0 if not problems else 1
+    ok = not problems
+    if not args.dry_run:
+        from gestura.dataset.validate import ERROR, validate_session
+        result = validate_session(folder)
+        print(f"Session validator (GES-72): {'PASS' if result.passed else 'FAIL'}")
+        for f in result.findings:
+            if f.level == ERROR:
+                print(f"  {f}")
+        ok = ok and result.passed
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
