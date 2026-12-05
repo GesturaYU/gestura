@@ -48,7 +48,7 @@ def _ndjson(path, objs):
 def build_session(root: Path) -> Path:
     """A complete synthetic cued session as the reader (GES-69) and the flow (GES-71) write it."""
     session = new_session(START, "P1", "R1", "campus", "dataset", SETUP, other_people_count=1,
-                          recorder_in_room=True, collection_tool_version="test 0000000")
+                          recorder_in_room=True, recorder_code="P2", collection_tool_version="test 0000000")
     trials, t = [], T0_NS + int(LEAD_S * 1e9)
     for p in make_trial_plan(rng=random.Random(1)):
         a, b = t, t + int(TRIAL_S * 1e9)
@@ -62,7 +62,7 @@ def build_session(root: Path) -> Path:
     for i in range(n):
         ns = T0_NS + int(i * 1e9 / RATE_HZ)
         line = synthetic_line(1000 + i, 300_000 + i * 11_111, length=4, rng=rng)
-        records.append({"schema_version": "1.0.0", "receiver_id": "rx1", "host_time_utc": _utc(ns),
+        records.append({"schema_version": wire.SCHEMA_VERSION, "receiver_id": "rx1", "host_time_utc": _utc(ns),
                         "host_monotonic_ns": ns, **wire.classify_line(line).fields, "raw_line": line})
 
     cut = next(line for line in (FIXTURES / "ges67_wire_v1.csv").read_text(encoding="utf-8").splitlines()
@@ -149,7 +149,7 @@ def test_complete_synthetic_session_passes_without_findings(session):
 
 
 def test_recording_flow_dry_run_passes(tmp_path, capsys):
-    code = record_session.main(["--dry-run", "--auto", "--participant", "P2", "--room", "R3",
+    code = record_session.main(["--dry-run", "--auto", "--participant", "P2", "--recorder", "P1", "--room", "R3",
                                 "--room-type", "residential", "--other-people", "0", "--out", str(tmp_path)])
     assert code == 0
     capsys.readouterr()
@@ -198,6 +198,10 @@ def _unknown_event(folder):
 INVALID = [
     ("missing key", lambda f: edit_json(f, lambda s: s.pop("room_type")), "session.json", "room_type"),
     ("schema version", lambda f: edit_json(f, lambda s: s.update(schema_version="2.0.0")), "session.json", "schema_version"),
+    ("schema 1.0.0 without recorder_code", lambda f: edit_json(f, lambda s: s.update(schema_version="1.0.0")), "session.json", "schema_version"),
+    ("missing recorder_code", lambda f: edit_json(f, lambda s: s.pop("recorder_code")), "session.json", "recorder_code"),
+    ("participant counted as recorder in the room", lambda f: edit_json(f, lambda s: s.update(recorder_code="P1")), "session.json", "recorder_in_room"),
+    ("continuous recording by another member", lambda f: edit_json(f, lambda s: s.update(session_type="continuous_no_gesture")), "session.json", "recorder_code"),
     ("session_id vs start time", lambda f: edit_json(f, _shift_start), "session.json", "session_id"),
     ("recording date", lambda f: edit_json(f, lambda s: s.update(recording_date="2026-11-22")), "session.json", "recording_date"),
     ("not finalized", lambda f: edit_json(f, lambda s: s.update(end_time_utc=None)), "session.json", "end_time_utc"),
@@ -231,6 +235,18 @@ def test_participant_name_fails_and_is_not_repeated_in_the_output(session):
     report = validate_session(session)
     assert has_error(report, "session.json", "participant_code")
     assert all("Ayse" not in str(f) for f in report.findings)
+
+
+def test_recorder_name_fails_and_is_not_repeated_in_the_output(session):
+    edit_json(session, lambda s: s.update(recorder_code="Ayse Yilmaz"))
+    report = validate_session(session)
+    assert has_error(report, "session.json", "recorder_code")
+    assert all("Ayse" not in str(f) for f in report.findings)
+
+
+def test_participant_recording_themselves_passes(session):
+    edit_json(session, lambda s: s.update(recorder_code="P1", recorder_in_room=False))
+    assert validate_session(session).passed
 
 
 def test_wrong_directory_name_fails(session):

@@ -42,7 +42,7 @@ def test_fixture_stream_through_one_receiver(tmp_path, bus):
                                "host_monotonic_ns"]
     assert list(first)[4:-1] == list(wire.FIELDS)
     assert first["raw_line"].startswith("CSI_DATA,100,")
-    assert first["schema_version"] == "1.0.0" and first["receiver_id"] == "rx1"
+    assert first["schema_version"] == wire.SCHEMA_VERSION and first["receiver_id"] == "rx1"
     assert first["host_time_utc"].endswith("Z")
     assert isinstance(first["data"], list)
 

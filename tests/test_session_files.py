@@ -27,7 +27,7 @@ SETUP = {
 def _session(**kw):
     args = dict(start_utc=datetime(2026, 11, 21, 9, 0, 0, tzinfo=timezone.utc),
                 participant_code="P1", room_id="R1", room_type="campus", room_role="dataset",
-                setup=SETUP, other_people_count=1, recorder_in_room=True,
+                setup=SETUP, other_people_count=1, recorder_in_room=True, recorder_code="P2",
                 collection_tool_version="test")
     args.update(kw)
     return new_session(**args)
@@ -62,10 +62,18 @@ def test_session_folder_name(tmp_path):
 
 
 @pytest.mark.parametrize("kw", [{"participant_code": "P6"}, {"room_id": "kitchen"},
-                                {"room_role": "test"}, {"other_people_count": 0}])
+                                {"room_role": "test"}, {"other_people_count": 0},
+                                {"recorder_code": "P6"}, {"recorder_code": "P1"},
+                                {"session_type": "continuous_no_gesture"}])
 def test_invalid_metadata_is_rejected(kw):
     with pytest.raises(ValueError):
         _session(**kw)
+
+
+def test_participant_may_record_themselves():
+    session = _session(recorder_code="P1", recorder_in_room=False, other_people_count=0)
+    assert session["recorder_code"] == "P1"
+    assert session["recorder_in_room"] is False
 
 
 def test_session_json_round_trip(tmp_path):

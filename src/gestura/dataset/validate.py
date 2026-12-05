@@ -1,7 +1,7 @@
 """Validate recorded sessions against the CSI session contract (GES-72).
 
 Checks one session directory, or every session of a dataset root, against
-docs/csi-session-contract-v1.md (schema 1.0.0), Sections 2 and 3: the directory layout,
+docs/csi-session-contract-v1.md (schema 1.1.0), Sections 2 and 3: the directory layout,
 session.json, trials.csv, receivers/<receiver_id>.ndjson and events.ndjson. Each finding names
 the file, the line or field, and what is wrong.
 
@@ -190,8 +190,8 @@ def _check_session_json(c: _Checker, s: dict, dry_run: bool) -> List[str]:
             c.add(ERROR, P, "required key is missing (contract Section 3)", key)
     for key in s:
         if key not in SESSION_KEYS:
-            c.add(WARNING, P, "not a key of contract 1.0.0; do not store names or other identifying "
-                              "data in session.json", key)
+            c.add(WARNING, P, f"not a key of contract {SCHEMA_VERSION}; do not store names or other "
+                              "identifying data in session.json", key)
 
     if "schema_version" in s and s["schema_version"] != SCHEMA_VERSION:
         c.add(ERROR, P, f"is {s['schema_version']!r}; this validator checks schema {SCHEMA_VERSION}",
@@ -380,6 +380,7 @@ def _check_people(c: _Checker, s: dict) -> None:
     for key in ("other_people_present", "recorder_in_room"):
         if key in s and not isinstance(s[key], bool):
             c.add(ERROR, P, f"must be true or false, got {s[key]!r}", key)
+    _check_recorder(c, s)
     if count is None:
         return
     if isinstance(s.get("other_people_present"), bool) and s["other_people_present"] != (count > 0):
@@ -388,6 +389,25 @@ def _check_people(c: _Checker, s: dict) -> None:
     if s.get("recorder_in_room") is True and count < 1:
         c.add(ERROR, P, "the recorder is in the room, so other_people_count must count them (at least 1)",
               "other_people_count")
+
+
+def _check_recorder(c: _Checker, s: dict) -> None:
+    """recorder_code (contract 1.1.0, GES-81): who ran the recording; used by the held-out
+    participant rule of docs/evaluation-splits-v1.md, Section 2.2."""
+    P = "session.json"
+    if "recorder_code" not in s:
+        return
+    rc = s["recorder_code"]
+    if not (isinstance(rc, str) and _PARTICIPANT_RE.fullmatch(rc)):
+        # The value is not repeated here: it may be a name.
+        c.add(ERROR, P, "must be a participant code P1-P5, never a name (value not shown)", "recorder_code")
+        return
+    if rc == s.get("participant_code") and s.get("recorder_in_room") is True:
+        c.add(ERROR, P, "equals participant_code, so the recorder is the participant and not another "
+                        "person in the room (recorder_in_room must be false)", "recorder_in_room")
+    if s.get("session_type") == "continuous_no_gesture" and rc != s.get("participant_code"):
+        c.add(ERROR, P, "a continuous recording is made by the participant, so it must equal "
+                        "participant_code", "recorder_code")
 
 
 def _check_signal_check(c: _Checker, s: dict, receiver_ids: List[str]) -> None:

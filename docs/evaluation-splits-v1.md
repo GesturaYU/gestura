@@ -1,6 +1,6 @@
 # CSI evaluation splits (v1)
 
-**Jira:** GES-74. Uses the session contract docs/csi-session-contract-v1.md (schema 1.0.0).
+**Jira:** GES-74; decisions before real collection: GES-81 (Section 8). Uses the session contract docs/csi-session-contract-v1.md (schema 1.1.0).
 
 This protocol defines how recorded sessions are divided for evaluation so that no information from test sessions reaches training. It is agreed before real data collection starts. Implementing the split code (UC22) is later work.
 
@@ -37,6 +37,7 @@ The targets below are provisional acceptance targets from the SoW (Table 12). Th
 
 - **Grouping key:** `participant_code` (`P1`–`P5`).
 - **Rule.** Leave one participant out: train on the sessions of the other four participants and test on the sessions of the held-out participant. This gives 5 folds.
+- **Recorder.** A training or validation session in which the held-out participant was in the room as the recorder (`recorder_code` equals the held-out code and `recorder_in_room` is `true`) is left out of that fold.
 - **Target:** macro-F1 ≥ 0.60.
 
 ### 2.3 Held-out room
@@ -80,6 +81,7 @@ Each comparison is reported separately. The results of the three comparisons are
 | `session_id` | `session.json` and `trials.csv`. | Keeps a session whole; joins trials to their session. |
 | `recording_date` | `session.json` (local Europe/Istanbul date of the session start; also the directory prefix). | Held-out day grouping and each room's day order. |
 | `participant_code` | `session.json`. | Held-out participant grouping. |
+| `recorder_code`, `recorder_in_room` | `session.json`. | Finds sessions in which the held-out participant was in the room as the recorder (Section 2.2). |
 | `room_id` | `session.json`. | Held-out room grouping; each room's day order. |
 | `room_role` | `session.json`. | Keeps `final_demo` sessions out of training and validation. |
 | `session_type` | `session.json`. | Keeps `continuous_no_gesture` sessions out of the classification splits. |
@@ -94,17 +96,17 @@ Each comparison is reported separately. The results of the three comparisons are
 |---|---|
 | All comparisons | `session_id`, `room_role`, `session_type`, `class_label`, `failed`, `cue_start_monotonic_ns`, `cue_end_monotonic_ns`, `schema_version` |
 | Held-out day | `recording_date`, `room_id` (each room's day order) |
-| Held-out participant | `participant_code` |
+| Held-out participant | `participant_code`, `recorder_code`, `recorder_in_room` |
 | Held-out room | `room_id` |
 
-**Schema check.** Every field above is stored by contract 1.0.0 (Sections 2 and 3), so no field is missing for the splits as defined in Sections 1–3. One possible gap remains: `session.json` records whether the recorder was in the room (`recorder_in_room`) but not who the recorder was. The recorder is one of P1–P5, so in the held-out participant comparison the held-out participant may have been in the room as the recorder during training sessions, and the protocol cannot detect this. See open question 4.
+**Schema check.** Every field above is stored by contract 1.1.0 (Sections 2 and 3), so no field is missing for the splits as defined in Sections 1–3. Contract 1.0.0 recorded whether the recorder was in the room but not who it was; `recorder_code` was added in 1.1.0 (GES-81, open question 4).
 
 ## 5. Leakage check (later work)
 
 The split code must run these checks for every fold before any result is reported. If a check fails, no result of that fold is reported.
 
 1. No `session_id` is in more than one of inner training, validation and test during model selection, and no test session is in the final training set.
-2. No value of the held-out key (test date, held-out participant code, held-out room ID) appears in the training or validation sessions. For held-out day, this includes the date rule of Section 2.1.
+2. No value of the held-out key (test date, held-out participant code, held-out room ID) appears in the training or validation sessions. For held-out day, this includes the date rule of Section 2.1. For held-out participant, the held-out participant is also not the recorder in the room of any training or validation session (Section 2.2).
 3. No `final_demo` session is in training or validation.
 4. No `continuous_no_gesture` session is in any classification split.
 5. No trial with `failed = true` is in training, validation or test.
@@ -127,10 +129,31 @@ The split code must run these checks for every fold before any result is reporte
 - Implementing the split code (UC22) and the leakage check of Section 5 is later work, outside GES-74.
 - Model performance is not reported in GES-74.
 
+## 8. Decisions before real collection (GES-81)
+
+These decisions were made in Sprint 5 (30 Nov–13 Dec 2026), before the first real session.
+
+- **Recorder code (open question 4).** Added. Contract 1.1.0 stores `recorder_code` in `session.json`, and the held-out participant rule of Section 2.2 uses it. The recording flow asks for it (`--recorder`), and the session validator checks it.
+- **Receivers.** Every Sprint 5 session uses one receiver (`rx1`). A second receiver is added only in a sprint in which two working ESP32-S3 receivers are available on all its recording days; this is decided in that sprint's planning.
+- **Rooms.** The residential rooms are the team members' own rooms, one per member (five residential rooms), and the campus rooms are added to them. This replaces the four residential rooms of the recording procedure (GES-73, Section 4), which is updated to match. The number of campus rooms is decided with open question 2.
+- **Sprint 5 sessions.** The first iteration records one residential and one campus room. GES-83 and GES-84 use this list as their target.
+
+| Story | Room | Recording days | Participants | Sessions |
+|---|---|---|---|---|
+| GES-83 | One residential room (a team member's own room) | 1 | 1 | 1 `cued_trials` session |
+| GES-84 | One campus room | 1 | 1, not the GES-83 participant | 1 `cued_trials` session |
+
+Both rooms have `room_role: dataset`. The story owners choose the room code, the date and the participant from the private lists (contract Section 4). No 10-minute `continuous_no_gesture` recording is made in Sprint 5, because the recording flow does not support it yet ([collection README](../src/gestura/app/collection/README.md), "Not yet included").
+
+- **What the Sprint 5 result means.** With one participant per room, the held-out participant comparison has two folds, and each fold also changes the room. Its result checks the pipeline from recording to report; it is not a measurement against the targets of Section 2.
+
 ## Open questions
 
-1. **Held-out day:** is the combined rule of Section 2.1 acceptable, and will the recording schedule avoid the date overlap described there?
-2. **Held-out room:** the recording procedure (GES-73, Section 4) says data is collected in 7 rooms and that the final demonstration room is kept out of training. Is the final demonstration room one of these 7 rooms (6 dataset rooms, 6 folds) or an additional room (7 dataset rooms, 7 folds)?
-3. **Held-out day:** a room's second day (validation) can fall on the same date as another room's first day (training), which puts validation and training sessions on the same date. Should such training sessions be left out of the inner training set during model selection, as is done for the test dates?
-4. **Recorder identity (held-out participant):** the person who records a session is one of P1–P5, but `session.json` stores only whether the recorder was in the room (`recorder_in_room`), not who it was. The held-out participant may therefore have been in the room as the recorder during training sessions, which the protocol cannot detect. Adding the recorder's participant code would be a contract change (GES-67). Should it be added? This must be decided before real collection.
-5. **Combining folds:** the held-out participant and held-out room comparisons have several folds, but each has one SoW target. Is the reported value computed from the pooled test predictions of all folds, or as the mean of the fold results, and how is the confidence interval resampled in that case?
+Question 4 was decided in GES-81 (Section 8). The others are decided in Sprint 6, before the sessions they affect are recorded.
+
+1. **Held-out day:** is the combined rule of Section 2.1 acceptable, and will the recording schedule avoid the date overlap described there? *Decided in:* Sprint 6, when the recording days of the remaining rooms are scheduled.
+2. **Held-out room:** the recording procedure (GES-73, Section 4) keeps the final demonstration room out of training. With five residential rooms and the campus rooms (Section 8), is the final demonstration room one of the dataset rooms or an additional room, and how many campus rooms are recorded? The number of folds in Section 2.3 follows from this. *Decided in:* Sprint 6, before the remaining rooms are recorded.
+3. **Held-out day:** a room's second day (validation) can fall on the same date as another room's first day (training), which puts validation and training sessions on the same date. Should such training sessions be left out of the inner training set during model selection, as is done for the test dates? *Decided in:* Sprint 6, with question 1.
+4. **Recorder identity (held-out participant):** decided in GES-81. `recorder_code` is added (contract 1.1.0; Sections 2.2 and 8).
+5. **Combining folds:** the held-out participant and held-out room comparisons have several folds, but each has one SoW target. Is the reported value computed from the pooled test predictions of all folds, or as the mean of the fold results, and how is the confidence interval resampled in that case? *Decided in:* Sprint 6.
+6. **Sample count (NFR-04):** NFR-04 asks for at least 432 accepted samples per gesture and 864 `no_gesture` samples. Does the room plan of Section 8 reach this once failed trials and the final demonstration room are left out, and does the target also apply to the training data of each fold (Section 6)? *Decided in:* Sprint 6, with question 2.

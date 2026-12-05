@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass
 from typing import Optional, Union
 
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.1.0"
 
 FIELDS = (
     "type", "id", "mac", "rssi", "rate", "sig_mode", "mcs", "bandwidth", "smoothing",
