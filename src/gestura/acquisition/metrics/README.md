@@ -2,7 +2,7 @@
 
 Computes the `packet_metrics` of `session.json` for each receiver from the host reader's output
 (GES-69), following [`docs/csi-session-contract-v1.md`](../../../../docs/csi-session-contract-v1.md)
-(contract 1.0.0), Section 2 "Packet metrics" and Section 3. It also compares the result with
+(contract 1.1.0), Section 2 "Packet metrics" and Section 3. It also compares the result with
 NFR-09: each receiver delivers at least 80 packets/s with packet loss below 5 %.
 
 | File | Purpose |
