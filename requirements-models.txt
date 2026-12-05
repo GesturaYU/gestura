@@ -1,0 +1,5 @@
+# Model work only (GES-89, GES-92). Not needed for recording.
+# On Linux, install the CPU build of torch first; see CONTRIBUTING.md, Setup.
+-r requirements.txt
+torch==2.15.0
+mantis-tsfm==1.1.0
