@@ -10,6 +10,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from gestura.acquisition.metrics import ReceiverMetrics
 from gestura.app.collection.session_files import FAILED_REASONS, TrialRecord, to_rfc3339
 
 
@@ -21,7 +22,8 @@ class FlowConfig:
     warmup_records: int = 100       # records after a header before the gain is fixed (GES-67)
     warmup_timeout_s: float = 30.0
     signal_check_s: float = 10.0
-    min_packet_rate_hz: float = 80.0  # NFR-09; loss < 5 % is checked once GES-70 is merged
+    min_packet_rate_hz: float = 80.0  # NFR-09
+    max_loss_percent: float = 5.0     # NFR-09: loss must be below this value
 
 
 class RealClock:
@@ -62,27 +64,57 @@ def _poll_into(source, log):
     return events
 
 
+def records_since_restart(log, receiver_id, enough):
+    """Records of a receiver since its last header in the log, counted up to `enough`.
+
+    Without a header the count starts at the beginning of the session.
+    """
+    n = 0
+    for e in reversed(log):
+        if e.receiver_id != receiver_id:
+            continue
+        if e.kind == "header":
+            break
+        n += 1
+        if n >= enough:
+            break
+    return n
+
+
+def is_warmed_up(source, cfg, log):
+    return all(records_since_restart(log, rid, cfg.warmup_records) >= cfg.warmup_records
+               for rid in source.receiver_ids)
+
+
 def wait_for_warmup(source, clock, cfg, log, poll_s=0.1):
-    """Wait until every receiver has sent a header and `warmup_records` records after it."""
-    counts = {rid: None for rid in source.receiver_ids}  # None = no header seen yet
+    """Wait until every receiver has sent `warmup_records` records since its last restart.
+
+    The count starts at the beginning of the session and starts again at every header (receiver
+    restart or reconnect). When opening the port does not reset the receiver (Windows, GES-69
+    board check), no header arrives: the receiver was already running, and after 100 records seen
+    by the host its gain is fixed in any case (contract Section 1: fixed from the 100th packet
+    after boot). Records already in `log` count, so a wait during the trials resumes the count.
+    """
     deadline = clock.monotonic_ns() + int(cfg.warmup_timeout_s * 1e9)
     while True:
-        for e in _poll_into(source, log):
-            if e.kind == "header":
-                counts[e.receiver_id] = 0
-            elif counts[e.receiver_id] is not None:
-                counts[e.receiver_id] += 1
-        if all(c is not None and c >= cfg.warmup_records for c in counts.values()):
+        _poll_into(source, log)
+        if is_warmed_up(source, cfg, log):
             return
         if clock.monotonic_ns() >= deadline:
-            missing = [rid for rid, c in counts.items() if c is None or c < cfg.warmup_records]
+            missing = [f"{rid} ({records_since_restart(log, rid, cfg.warmup_records)} records)"
+                       for rid in source.receiver_ids
+                       if records_since_restart(log, rid, cfg.warmup_records) < cfg.warmup_records]
             raise FlowError(f"No gain warm-up from {', '.join(missing)} within {cfg.warmup_timeout_s:g} s. "
-                            "Restart the receiver(s) so that the header row is seen.")
+                            "Check that the sender is powered and the receiver is connected.")
         clock.sleep(poll_s)
 
 
 def run_signal_check(source, clock, cfg, log):
-    """Count records per receiver over the check interval and compare with the minimum rate."""
+    """Count records per receiver over the check interval and compare with NFR-09.
+
+    Passes when every receiver is connected, delivers at least `min_packet_rate_hz` and loses
+    less than `max_loss_percent` of the sender ids in the interval (GES-70 method).
+    """
     time_utc = clock.utc_now()
     _poll_into(source, log)
     t0 = clock.monotonic_ns()
@@ -92,19 +124,37 @@ def run_signal_check(source, clock, cfg, log):
     interval_s = (t1 - t0) / 1e9
     receivers = {}
     for rid in source.receiver_ids:
-        n = sum(1 for e in events if e.receiver_id == rid and e.kind == "record" and t0 < e.host_monotonic_ns <= t1)
-        receivers[rid] = {"connected": n > 0, "packet_rate_hz": round(n / interval_s, 1)}
-    passed = all(r["connected"] and r["packet_rate_hz"] >= cfg.min_packet_rate_hz for r in receivers.values())
+        window = [e for e in events
+                  if e.receiver_id == rid and e.kind == "record" and t0 < e.host_monotonic_ns <= t1]
+        metrics = ReceiverMetrics(rid)
+        for e in window:
+            if e.sender_id is not None:
+                metrics.add_record(e.sender_id, e.host_monotonic_ns)
+        loss = metrics.summary(interval_s)["estimated_loss_percent"]
+        receivers[rid] = {"connected": bool(window), "packet_rate_hz": round(len(window) / interval_s, 1),
+                          "estimated_loss_percent": loss}
+    passed = all(r["connected"] and r["packet_rate_hz"] >= cfg.min_packet_rate_hz
+                 and r["estimated_loss_percent"] is not None
+                 and r["estimated_loss_percent"] < cfg.max_loss_percent for r in receivers.values())
     return {"time_utc": to_rfc3339(time_utc), "interval_s": cfg.signal_check_s, "passed": passed,
             "receivers": receivers}
 
 
 def run_trials(plan, session_id, source, clock, ui, beep, cfg, log, on_trial=None):
-    """Play the planned trials and return one TrialRecord per trial."""
+    """Play the planned trials and return one TrialRecord per trial.
+
+    Right before each start beep the gain warm-up is checked again: a receiver that restarted or
+    reconnected during the session (it boots again when its USB cable is plugged back) first
+    sends `warmup_records` records, so no cue window holds packets from before its gain is fixed.
+    """
     done = []
     for i, planned in enumerate(plan, start=1):
         ui.show_next(i, len(plan), planned.class_label)
         clock.sleep(cfg.lead_in_s)
+        _poll_into(source, log)
+        if not is_warmed_up(source, cfg, log):
+            ui.show("  A receiver restarted: waiting for its gain warm-up, the start beep follows ...")
+            wait_for_warmup(source, clock, cfg, log)
 
         start_utc, start_ns = clock.utc_now(), clock.monotonic_ns()
         beep(1000, 150)                       # start cue

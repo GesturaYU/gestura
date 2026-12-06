@@ -96,7 +96,7 @@ A session is one participant recording in one room on one day ([recording proced
 | `receivers` | List; each has `receiver_id`, `board_id`, `usb_serial_number`, `transport_port`, `firmware_commit`, `channel`, `bandwidth_mhz`, `gain_setting`. |
 | `placement` | `description` (coded, no address), `sender_height_m`, and per `receiver_id`: `distance_from_sender_m`, `height_m`, `antenna_orientation`. Distances are in metres between the centres of the boards' PCB antennas; heights are from the floor to the antenna. `antenna_orientation` is `facing_sender` or `other` with a short note. |
 | `other_people_present`, `other_people_count`, `recorder_in_room` | Everyone in the room except the participant counts as another person, including the recorder. `recorder_in_room` says whether the recorder was one of them. No identities. |
-| `signal_check` | `time_utc`, `interval_s`, `passed` (boolean) and per `receiver_id`: `connected` and `packet_rate_hz` over the interval. The pass criterion is defined in the recording flow (GES-71). |
+| `signal_check` | `time_utc`, `interval_s`, `passed` (boolean) and per `receiver_id`: `connected` and `packet_rate_hz` over the interval, and `estimated_loss_percent` (GES-70 method, `null` if no sender id was seen). The pass criterion is defined in the recording flow (GES-71, GES-80). |
 | `packet_metrics` | Per `receiver_id`: `accepted_records`, `unique_sender_ids`, `duplicates`, `malformed_lines`, `first_id`, `last_id`, `expected_ids`, `missing_ids`, `sender_restarts`, `disconnect_intervals`, `rate_interval_s`, `measured_packet_rate_hz`, `estimated_loss_percent`, `provisional`. |
 | `collection_tool_version` | Host reader and collection tool version or commit. |
 
