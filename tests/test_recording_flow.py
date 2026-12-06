@@ -8,10 +8,10 @@ import pytest
 
 from gestura.app.collection.alignment import check_alignment
 from gestura.app.collection.flow import (AutoUI, FakeClock, FlowConfig, FlowError,
-                                         run_signal_check, wait_for_warmup)
+                                         run_signal_check, run_trials, wait_for_warmup)
 from gestura.app.collection.record_session import record
 from gestura.app.collection.session_files import TRIALS_COLUMNS
-from gestura.app.collection.sources import SyntheticSource
+from gestura.app.collection.sources import SourceEvent, SyntheticSource
 from gestura.app.collection.trial_plan import make_trial_plan
 
 
@@ -97,6 +97,58 @@ def test_warm_up_starts_again_after_a_header():
     wait_for_warmup(source, clock, FlowConfig(), log)
     header = next(e.host_monotonic_ns for e in log if e.kind == "header")
     assert sum(1 for e in log if e.kind == "record" and e.host_monotonic_ns > header) >= 100
+
+
+class RestartingSource(SyntheticSource):
+    """A receiver that restarts once at `restart_ns` (e.g. its USB cable plugged back in)."""
+
+    def __init__(self, *args, restart_ns, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.restart_ns = restart_ns
+
+    def poll(self):
+        out = super().poll()
+        if self.restart_ns is not None and self.clock.monotonic_ns() >= self.restart_ns:
+            out = sorted(out + [SourceEvent("rx1", self.restart_ns, "header")],
+                         key=lambda e: e.host_monotonic_ns)
+            self.restart_ns = None
+        return out
+
+
+class ShowUI(AutoUI):
+    def __init__(self):
+        super().__init__()
+        self.shown = []
+
+    def show(self, text):
+        self.shown.append(text)
+
+
+def _trials_with_restart(restart_after_s):
+    clock = FakeClock()
+    source = RestartingSource(["rx1"], clock, restart_ns=None)
+    source.start()
+    log, ui = [], ShowUI()
+    wait_for_warmup(source, clock, FlowConfig(), log)
+    source.restart_ns = clock.monotonic_ns() + int(restart_after_s * 1e9)
+    restart_ns = source.restart_ns
+    plan = make_trial_plan(random.Random(5), counts={"push": 1, "slow_wave": 1, "fast_wave": 0, "no_gesture": 0})
+    trials = run_trials(plan, "S1", source, clock, ui, lambda f, ms: None, FlowConfig(), log)
+    return trials, log, ui, restart_ns
+
+
+def test_a_restart_during_the_lead_in_delays_the_start_beep_until_the_warm_up():
+    trials, log, ui, restart_ns = _trials_with_restart(1.5)  # 0.5 s before the start beep
+    after = sorted(e.host_monotonic_ns for e in log if e.kind == "record" and e.host_monotonic_ns > restart_ns)
+    assert trials[0].cue_start_monotonic_ns > after[99]
+    assert any("restarted" in text for text in ui.shown)
+    assert trials[0].cue_end_monotonic_ns - trials[0].cue_start_monotonic_ns == 3_000_000_000
+
+
+def test_without_a_restart_the_start_beep_is_not_delayed():
+    trials, _, ui, _ = _trials_with_restart(1000)
+    assert ui.shown == []
+    assert trials[1].cue_start_monotonic_ns - trials[0].cue_start_monotonic_ns == 7_000_000_000
 
 
 def test_a_silent_receiver_stops_the_session_before_any_trial():

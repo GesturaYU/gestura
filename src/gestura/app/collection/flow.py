@@ -64,6 +64,28 @@ def _poll_into(source, log):
     return events
 
 
+def records_since_restart(log, receiver_id, enough):
+    """Records of a receiver since its last header in the log, counted up to `enough`.
+
+    Without a header the count starts at the beginning of the session.
+    """
+    n = 0
+    for e in reversed(log):
+        if e.receiver_id != receiver_id:
+            continue
+        if e.kind == "header":
+            break
+        n += 1
+        if n >= enough:
+            break
+    return n
+
+
+def is_warmed_up(source, cfg, log):
+    return all(records_since_restart(log, rid, cfg.warmup_records) >= cfg.warmup_records
+               for rid in source.receiver_ids)
+
+
 def wait_for_warmup(source, clock, cfg, log, poll_s=0.1):
     """Wait until every receiver has sent `warmup_records` records since its last restart.
 
@@ -71,20 +93,17 @@ def wait_for_warmup(source, clock, cfg, log, poll_s=0.1):
     restart or reconnect). When opening the port does not reset the receiver (Windows, GES-69
     board check), no header arrives: the receiver was already running, and after 100 records seen
     by the host its gain is fixed in any case (contract Section 1: fixed from the 100th packet
-    after boot).
+    after boot). Records already in `log` count, so a wait during the trials resumes the count.
     """
-    counts = {rid: 0 for rid in source.receiver_ids}
     deadline = clock.monotonic_ns() + int(cfg.warmup_timeout_s * 1e9)
     while True:
-        for e in _poll_into(source, log):
-            if e.kind == "header":
-                counts[e.receiver_id] = 0
-            else:
-                counts[e.receiver_id] += 1
-        if all(c >= cfg.warmup_records for c in counts.values()):
+        _poll_into(source, log)
+        if is_warmed_up(source, cfg, log):
             return
         if clock.monotonic_ns() >= deadline:
-            missing = [f"{rid} ({c} records)" for rid, c in counts.items() if c < cfg.warmup_records]
+            missing = [f"{rid} ({records_since_restart(log, rid, cfg.warmup_records)} records)"
+                       for rid in source.receiver_ids
+                       if records_since_restart(log, rid, cfg.warmup_records) < cfg.warmup_records]
             raise FlowError(f"No gain warm-up from {', '.join(missing)} within {cfg.warmup_timeout_s:g} s. "
                             "Check that the sender is powered and the receiver is connected.")
         clock.sleep(poll_s)
@@ -122,11 +141,20 @@ def run_signal_check(source, clock, cfg, log):
 
 
 def run_trials(plan, session_id, source, clock, ui, beep, cfg, log, on_trial=None):
-    """Play the planned trials and return one TrialRecord per trial."""
+    """Play the planned trials and return one TrialRecord per trial.
+
+    Right before each start beep the gain warm-up is checked again: a receiver that restarted or
+    reconnected during the session (it boots again when its USB cable is plugged back) first
+    sends `warmup_records` records, so no cue window holds packets from before its gain is fixed.
+    """
     done = []
     for i, planned in enumerate(plan, start=1):
         ui.show_next(i, len(plan), planned.class_label)
         clock.sleep(cfg.lead_in_s)
+        _poll_into(source, log)
+        if not is_warmed_up(source, cfg, log):
+            ui.show("  A receiver restarted: waiting for its gain warm-up, the start beep follows ...")
+            wait_for_warmup(source, clock, cfg, log)
 
         start_utc, start_ns = clock.utc_now(), clock.monotonic_ns()
         beep(1000, 150)                       # start cue
