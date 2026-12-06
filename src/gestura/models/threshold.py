@@ -4,8 +4,10 @@ Classifies each window as push, slow wave, fast wave or no gesture using only
 thresholds on CSI fluctuation, so that the trained models can be compared with a
 simple reference (NFR-03). Thresholds are chosen on validation windows only.
 
-Input: windows of CSI amplitude, shape (windows, time, subcarriers), sampled at a
-fixed rate. The number of subcarriers, the rate and the window length are not fixed.
+Input: windows of CSI amplitude, shape (windows, receivers, time, subcarriers) as made by
+the shared window step (GES-87), or (windows, time, subcarriers) for one receiver, sampled
+at a fixed rate. The number of receivers and subcarriers, the rate and the window length
+are not fixed.
 
 Rule, applied in this order:
   1. many zero crossings of the main fluctuation      -> no_gesture (only noise)
@@ -13,9 +15,11 @@ Rule, applied in this order:
   3. strong fluctuation                               -> slow_wave, otherwise push
 
 Features, computed per window without learned statistics:
-  - each packet is divided by its mean amplitude over the subcarriers, which removes
-    the gain that the receiver applies to a whole packet (ESP32 AGC);
-  - the main fluctuation is the first principal component over the subcarriers;
+  - each packet of each receiver is divided by its mean amplitude over that receiver's
+    subcarriers, which removes the gain that each receiver applies to a whole packet
+    (every ESP32 has its own AGC);
+  - the subcarriers of all receivers are then taken together: the main fluctuation is
+    the first principal component over them;
   - zero-crossing rate and dominant frequency are taken from that component, and the
     fluctuation strength is the mean over subcarriers of the standard deviation in time.
 """
@@ -32,19 +36,49 @@ FLAT_STRENGTH = 1e-9  # below this the window has no fluctuation (rounding level
 
 
 def _check_windows(x):
+    """Windows as float, shape (windows, receivers, time, subcarriers); 3-D is one receiver."""
     x = np.asarray(x)
     if np.iscomplexobj(x):
         raise ValueError("windows must hold CSI amplitude (real values), not complex CSI")
     x = x.astype(float)
-    if x.ndim != 3:
-        raise ValueError(f"windows must have shape (windows, time, subcarriers), got {x.shape}")
+    if x.ndim == 3:
+        x = x[:, None]
+    if x.ndim != 4:
+        raise ValueError("windows must have shape (windows, receivers, time, subcarriers) or "
+                         f"(windows, time, subcarriers), got {x.shape}")
     if x.shape[0] == 0:
         raise ValueError("no windows given")
-    if x.shape[2] < 2:
-        raise ValueError(f"at least 2 subcarriers are needed, got {x.shape[2]}")
+    if x.shape[1] == 0:
+        raise ValueError("windows have no receivers")
+    if x.shape[3] < 2:
+        raise ValueError(f"at least 2 subcarriers are needed, got {x.shape[3]}")
     if not np.all(np.isfinite(x)):
         raise ValueError("windows must be finite (no NaN or infinite values)")
     return x
+
+
+def check_rate(rate_hz):
+    """Sampling rate as a float; a clear error for anything but a positive finite number."""
+    number = (int, float, np.integer, np.floating)
+    if (isinstance(rate_hz, bool) or not isinstance(rate_hz, number)
+            or not np.isfinite(rate_hz) or rate_hz <= 0):
+        raise ValueError(f"rate_hz must be a positive number, got {rate_hz!r}")
+    return float(rate_hz)
+
+
+def packet_gain(x):
+    """Mean amplitude of every packet of every receiver over its subcarriers.
+
+    x has shape (windows, receivers, time, subcarriers); the result (windows, receivers,
+    time, 1). Each receiver has its own AGC, so the gain is taken per receiver.
+    """
+    with np.errstate(over="ignore"):
+        gain = x.mean(axis=3, keepdims=True)
+    if not np.all(np.isfinite(gain)):
+        raise ValueError("amplitude values are too large to average")
+    if np.any(gain <= 0):
+        raise ValueError("the mean amplitude of every packet must be positive")
+    return gain
 
 
 def _check_labels(y, n):
@@ -60,20 +94,15 @@ def _check_labels(y, n):
 def window_features(x, rate_hz):
     """Return zero-crossing rate (1/s), dominant frequency (Hz) and fluctuation strength."""
     x = _check_windows(x)
-    n, length, _ = x.shape
+    n, n_receivers, length, n_subcarriers = x.shape
     freqs = np.fft.rfftfreq(length, d=1.0 / rate_hz) if length > 0 else np.empty(0)
     band = (freqs >= FREQ_BAND_HZ[0]) & (freqs <= FREQ_BAND_HZ[1])
     if not np.any(band):
         raise ValueError(f"window of {length / rate_hz:.2f} s is too short for the "
                          f"{FREQ_BAND_HZ[0]}-{FREQ_BAND_HZ[1]} Hz band")
 
-    with np.errstate(over="ignore"):
-        gain = x.mean(axis=2, keepdims=True)
-    if not np.all(np.isfinite(gain)):
-        raise ValueError("amplitude values are too large to average")
-    if np.any(gain <= 0):
-        raise ValueError("the mean amplitude of every packet must be positive")
-    z = x / gain
+    # Gain removed per receiver, then all subcarriers of all receivers side by side.
+    z = (x / packet_gain(x)).transpose(0, 2, 1, 3).reshape(n, length, n_receivers * n_subcarriers)
     z = z - z.mean(axis=1, keepdims=True)
 
     strength = z.std(axis=1).mean(axis=1)
@@ -134,9 +163,7 @@ def _best_split(values, positive):
 
 class ThresholdRecognizer:
     def __init__(self, rate_hz):
-        if not np.isfinite(rate_hz) or rate_hz <= 0:
-            raise ValueError(f"rate_hz must be a positive number, got {rate_hz}")
-        self.rate_hz = float(rate_hz)
+        self.rate_hz = check_rate(rate_hz)
         self.thresholds_ = None
 
     def fit(self, x_train, y_train, x_val, y_val):

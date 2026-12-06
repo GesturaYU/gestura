@@ -46,3 +46,9 @@ def make_set(labels_per_class, rng, n_subcarriers=108, rate_hz=RATE_HZ, window_s
     windows = np.stack([make_window(label, rng, n_subcarriers, rate_hz, window_s)
                         for label in labels])
     return windows, np.array(labels)
+
+
+def split_receivers(windows, n_receivers):
+    """(windows, time, R * S) -> (windows, R, time, S): receivers that see the same motion."""
+    n, length, total = windows.shape
+    return windows.reshape(n, length, n_receivers, total // n_receivers).transpose(0, 2, 1, 3)

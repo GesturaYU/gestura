@@ -4,7 +4,7 @@ import pytest
 from gestura.app.collection.session_files import CLASS_LABELS as RECORDED_LABELS
 from gestura.models.threshold import CLASS_LABELS, ThresholdRecognizer, macro_f1, window_features
 
-from synthetic import RATE_HZ, make_set
+from synthetic import RATE_HZ, make_set, split_receivers
 
 
 def fitted(rng, n_subcarriers=108):
@@ -175,9 +175,10 @@ def test_labels_given_as_a_list_are_accepted():
     assert rec.thresholds_ is not None
 
 
-def test_a_non_positive_rate_is_an_error():
+@pytest.mark.parametrize("rate_hz", [0, "50", None])
+def test_a_rate_that_is_not_a_positive_number_is_an_error(rate_hz):
     with pytest.raises(ValueError, match="rate"):
-        ThresholdRecognizer(rate_hz=0)
+        ThresholdRecognizer(rate_hz=rate_hz)
 
 
 def test_a_window_without_time_samples_gives_a_clear_error():
@@ -210,3 +211,52 @@ def test_values_too_large_to_average_give_a_clear_error():
     x[0, 10, :] = 1e307
     with pytest.raises(ValueError, match="too large"):
         rec.predict(x)
+
+
+# Shared windows (GES-87) are (windows, receivers, time, subcarriers); 3-D input is one receiver.
+
+def test_one_receiver_in_four_dimensions_gives_the_same_prediction_as_three():
+    rec = fitted(np.random.default_rng(40))
+    x_test, _ = make_set(5, np.random.default_rng(41))
+    np.testing.assert_array_equal(rec.predict(x_test[:, None]), rec.predict(x_test))
+
+
+def test_recognizes_the_four_synthetic_classes_with_two_receivers():
+    rng = np.random.default_rng(42)
+    x_train, y_train = make_set(5, rng, 104)
+    x_val, y_val = make_set(15, rng, 104)
+    rec = ThresholdRecognizer(rate_hz=RATE_HZ).fit(split_receivers(x_train, 2), y_train,
+                                                   split_receivers(x_val, 2), y_val)
+    x_test, y_test = make_set(20, np.random.default_rng(43), 104)
+    assert np.mean(rec.predict(split_receivers(x_test, 2)) == y_test) >= 0.95
+
+
+def test_a_gain_change_on_one_receiver_does_not_change_the_prediction():
+    # Each receiver has its own AGC, so its packets are scaled independently of the other's.
+    rng = np.random.default_rng(44)
+    x_train, y_train = make_set(5, rng, 104)
+    x_val, y_val = make_set(15, rng, 104)
+    rec = ThresholdRecognizer(rate_hz=RATE_HZ).fit(split_receivers(x_train, 2), y_train,
+                                                   split_receivers(x_val, 2), y_val)
+    x_test = split_receivers(make_set(10, np.random.default_rng(45), 104)[0], 2)
+    changed = x_test.copy()
+    changed[:, 1] *= np.random.default_rng(46).uniform(0.2, 5.0, (len(x_test), 150, 1))
+    _, _, strength = window_features(x_test, RATE_HZ)
+    _, _, strength_changed = window_features(changed, RATE_HZ)
+    np.testing.assert_allclose(strength_changed, strength, rtol=1e-9)
+    np.testing.assert_array_equal(rec.predict(changed), rec.predict(x_test))
+
+
+def test_float32_windows_are_accepted():
+    # GES-87 stores windows as float32.
+    rec = fitted(np.random.default_rng(47))
+    x_test, _ = make_set(5, np.random.default_rng(48))
+    np.testing.assert_array_equal(rec.predict(x_test[:, None].astype(np.float32)),
+                                  rec.predict(x_test))
+
+
+def test_windows_with_five_dimensions_are_an_error():
+    rec = fitted(np.random.default_rng(49))
+    x_test, _ = make_set(1, np.random.default_rng(50))
+    with pytest.raises(ValueError, match="shape"):
+        rec.predict(x_test[:, None, None])
