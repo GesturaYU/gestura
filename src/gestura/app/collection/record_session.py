@@ -102,7 +102,10 @@ def load_setup(path):
 
 def _inside(path, root):
     path, root = os.path.realpath(path), os.path.realpath(root)
-    return os.path.commonpath([path, root]) == root
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:  # different drives on Windows, e.g. recordings on an external disk
+        return False
 
 
 def record(args, clock, ui, beep, cfg, plan=None, setup=None, make_source=None, version=None):

@@ -17,7 +17,7 @@ from gestura.acquisition.reader.fake_receiver import HEADER, synthetic_line
 from gestura.acquisition.reader.reader import LinkConfig, ReceiverSpec, SessionStartError
 from gestura.app.collection.alignment import check_alignment
 from gestura.app.collection.flow import AutoUI, FlowConfig, FlowError, RealClock
-from gestura.app.collection.record_session import (REPO_ROOT, load_setup, main, record)
+from gestura.app.collection.record_session import (REPO_ROOT, _inside, load_setup, main, record)
 from gestura.app.collection.sources import ReaderSource
 from gestura.app.collection.trial_plan import make_trial_plan
 from gestura.dataset.validate import validate_session
@@ -172,3 +172,8 @@ def test_cli_needs_a_setup_and_an_output_outside_the_repository(tmp_path):
         main(common + ["--out", str(tmp_path)])  # no --setup
     with pytest.raises(SystemExit):
         main(common + ["--setup", EXAMPLE_SETUP, "--out", os.path.join(REPO_ROOT, "data", "x")])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="drive letters exist only on Windows")
+def test_an_output_folder_on_another_drive_is_outside_the_repository():
+    assert _inside(r"Z:\Gestura CSI Recordings", r"C:\repo") is False
