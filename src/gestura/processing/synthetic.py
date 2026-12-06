@@ -14,6 +14,7 @@ none), so a recognizer can be tried end to end. Test data only, never a particip
 """
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import os
@@ -75,7 +76,11 @@ def make_synthetic_session(dataset_root, counts=None, rate_hz=90.0, failed=None,
             if labels.count(c) < n:
                 labels.append(c)
 
-    session = new_session(start_utc, "P1", "R1", "campus", "dataset", SETUP, 1, True, "synthetic")
+    # Schema 1.1.0 (GES-81) adds recorder_code; pass it only where new_session takes it.
+    recorder = {"recorder_code": "P2"} if "recorder_code" in inspect.signature(new_session).parameters else {}
+    session = new_session(start_utc=start_utc, participant_code="P1", room_id="R1", room_type="campus",
+                          room_role="dataset", setup=SETUP, other_people_count=1, recorder_in_room=True,
+                          collection_tool_version="synthetic", **recorder)
     folder = session_dir(os.fspath(dataset_root), session)
     os.makedirs(os.path.join(folder, "receivers"))
 

@@ -35,6 +35,7 @@ SUBCARRIERS = tuple(range(-26, 0)) + tuple(range(1, 27))
 LLTF_SLOTS = np.array([64 + k if k < 0 else k for k in SUBCARRIERS])
 PLUS_ONE = SUBCARRIERS.index(1)  # slot 1: inside the first four bytes when first_word is 1
 WARMUP_RECORDS = 100             # contract Section 1: gain fixed from the 100th packet after boot
+CUE_S = 3.0                      # cue window of the recording flow (GES-71)
 RESTART_KINDS = ("receiver_restarted", "receiver_reconnected")
 
 SKIP_REASONS = {
@@ -163,8 +164,11 @@ def load_session(path):
     """Read session.json, trials.csv, receivers/*.ndjson and events.ndjson of one session."""
     with open(os.path.join(path, "session.json"), encoding="utf-8") as f:
         meta = json.load(f)
-    with open(os.path.join(path, "trials.csv"), encoding="utf-8", newline="") as f:
-        trials = list(csv.DictReader(f))
+    trials_path = os.path.join(path, "trials.csv")
+    trials = []  # a continuous recording has no trials.csv (contract Section 3): no windows
+    if os.path.exists(trials_path):
+        with open(trials_path, encoding="utf-8", newline="") as f:
+            trials = list(csv.DictReader(f))
     events_path = os.path.join(path, "events.ndjson")
     events = _read_ndjson(events_path) if os.path.exists(events_path) else []
     receivers = {}
@@ -258,8 +262,8 @@ def make_windows(session, cfg=WindowConfig()):
             tids.append(tid)
             labels.append(t["class_label"])
             starts.append(a)
-    duration = cfg.length_s if cfg.length_s is not None else _cue_duration_s(session)
-    shape = (0, len(rids), cfg.steps(duration) if duration else 0, len(SUBCARRIERS))
+    duration = cfg.length_s if cfg.length_s is not None else (_cue_duration_s(session) or CUE_S)
+    shape = (0, len(rids), cfg.steps(duration), len(SUBCARRIERS))
     X = np.stack(xs).astype(np.float32) if xs else np.zeros(shape, dtype=np.float32)
     return Windows(X, np.array(sids, dtype=object), np.array(tids, dtype=np.int64),
                    np.array(labels, dtype=object), np.array(starts, dtype=np.int64), rids,

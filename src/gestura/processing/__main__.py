@@ -20,8 +20,11 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", 
 
 
 def _inside(path, root):
-    path, root = os.path.abspath(path), os.path.abspath(root)
-    return os.path.commonpath([path, root]) == root
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:  # different drives on Windows
+        return False
 
 
 def main(argv=None):

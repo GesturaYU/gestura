@@ -8,7 +8,7 @@ import pytest
 
 from gestura.dataset.validate import validate_session
 from gestura.processing import Normalizer, SUBCARRIERS, WindowConfig, load_session, load_windows, make_windows
-from gestura.processing.__main__ import main
+from gestura.processing.__main__ import _inside, main
 from gestura.processing.synthetic import make_synthetic_session
 from gestura.processing.windows import amplitude
 
@@ -134,3 +134,22 @@ def test_cli_summarizes_and_refuses_output_in_the_repository(session_dir, tmp_pa
     assert np.load(tmp_path / "w.npz", allow_pickle=False)["X"].shape == (8, 1, 150, 52)
     with pytest.raises(SystemExit):
         main([session_dir, "--out", os.path.join(os.path.dirname(__file__), "w.npz")])
+
+
+def test_a_continuous_recording_gives_no_windows_and_does_not_stop_the_dataset(tmp_path):
+    import shutil
+    real = make_synthetic_session(tmp_path, counts=COUNTS)
+    continuous = os.path.join(tmp_path, "sessions", "2026-12-02_S20261202-090000")
+    shutil.copytree(real, continuous)
+    os.remove(os.path.join(continuous, "trials.csv"))
+    meta = json.loads(open(os.path.join(continuous, "session.json"), encoding="utf-8").read())
+    meta.update(session_id="S20261202-090000", session_type="continuous_no_gesture")
+    with open(os.path.join(continuous, "session.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f)
+    w = load_windows(tmp_path)
+    assert w.X.shape == (8, 1, 150, 52) and set(w.session_id) == {load_session(real).session_id}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="drive letters exist only on Windows")
+def test_output_on_another_drive_is_outside_the_repository():
+    assert _inside(r"Z:\data\w.npz", r"C:\repo") is False
