@@ -5,7 +5,9 @@ the training windows. They are never computed from validation or test sessions
 (docs/evaluation-splits-v1.md, Section 3: feature normalization statistics are decided on
 training data only). `fit` therefore takes the training session ids explicitly and refuses to
 fit on anything else. The statistics are saved as JSON together with the window settings, so
-that evaluation and the real-time service apply the same values to windows made the same way.
+that evaluation and the real-time service apply the same values to windows made the same way:
+`transform` refuses windows whose rate, number of steps, per-packet gain or relative setting
+differ (`WindowConfig.value_key`), and windows or statistics without settings.
 """
 from __future__ import annotations
 
@@ -31,6 +33,8 @@ class Normalizer:
 
     @classmethod
     def fit(cls, windows: Windows, training_sessions):
+        if windows.config is None:
+            raise ValueError("the windows have no WindowConfig; make them with load_windows or make_windows")
         training_sessions = tuple(sorted(set(training_sessions)))
         if not training_sessions:
             raise ValueError("fit needs the ids of the training sessions")
@@ -46,9 +50,14 @@ class Normalizer:
     def transform(self, windows: Windows) -> Windows:
         if windows.receiver_ids != self.receiver_ids or tuple(windows.subcarriers) != tuple(self.subcarriers):
             raise ValueError("the windows have other receivers or subcarriers than the statistics")
-        if None not in (self.window_config, windows.config) and windows.config != self.window_config:
-            raise ValueError(f"the windows were made with {windows.config}, "
-                             f"the statistics with {self.window_config}")
+        if self.window_config is None:
+            raise ValueError("the statistics have no window settings (saved by an older version); fit them again")
+        if windows.config is None:
+            raise ValueError("the windows have no WindowConfig; make them with load_windows or make_windows")
+        mine, theirs = self.window_config.value_key(), windows.config.value_key()
+        if mine != theirs:
+            diff = ", ".join(f"{k} {theirs[k]} (statistics: {mine[k]})" for k in mine if mine[k] != theirs[k])
+            raise ValueError(f"the windows were made with other settings: {diff}")
         X = (windows.X - self.mean[None, :, None, :]) / self.std[None, :, None, :]
         return Windows(X.astype(np.float32), windows.session_id, windows.trial_id,
                        windows.class_label, windows.start_ns, windows.receiver_ids,

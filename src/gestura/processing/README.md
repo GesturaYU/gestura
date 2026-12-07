@@ -30,7 +30,7 @@ reshapes R x S itself.
 |---|---|---|
 | Packets of a trial | `host_monotonic_ns` inside the cue window (`trials.csv`) | Contract Section 3; the cue times are on the host clock. |
 | Order and time axis | Sender `id`, resampled to `rate_hz` (default **50 Hz**) | The reader gives one host time to all lines read in one chunk, and Python 3.12 on Windows steps in 15 ms. The sender's id advances at a steady rate (91 ids/s measured in GES-80), so the id is the finer clock. The id of the window start is the median of `id - rate * (t - start)` over the window's records. |
-| Window length and overlap | One window per trial = the whole **3 s** cue window (150 steps), no overlap | The recording procedure has one gesture per cue window. `WindowConfig(length_s, step_s)` gives sliding windows inside the cue window for the real-time service later. |
+| Window length and overlap | One window per trial = the first **3 s** (`cue_s`) of the cue window, always 150 steps, no overlap | The recording procedure has one gesture per cue window. The length comes from the settings, not from each trial: the flow ends the cue after a sleep that can wake a few ms late on Windows (3.0001 to 3.0017 s in the GES-80 session), and a measured 3.011 s would give 151 steps and windows that cannot be stacked. A cue more than 50 ms shorter than `cue_s` is left out (`short_cue`). `WindowConfig(length_s, step_s)` gives sliding windows inside the cue window for the real-time service later. |
 | Missing ids | Linear interpolation on the id axis | Up to the limit below. |
 | Subcarriers | The 52 used LLTF subcarriers, fixed: -26..-1, 1..26 | Slots 0 and 27..37 are always zero (contract Section 1). A fixed list keeps the same input size in every session; selecting by the data would not. If `first_word` is 1 the first four bytes are invalid, so subcarrier +1 takes the value of +2 (never seen in the GES-80 session). HT-LTF can be tried later. |
 | Feature | Amplitude `sqrt(imag² + real²)` per subcarrier (FR-23) | |
@@ -40,15 +40,22 @@ reshapes R x S itself.
 
 ## Which form each recognizer takes
 
-| Recognizer | Input | Why |
-|---|---|---|
-| Threshold reference (GES-88) | Windows from `load_windows(paths, cfg)`, **without** `Normalizer` | Positive amplitude around 1, so thresholds on the amplitude change can be read directly. |
-| From-scratch model (GES-89), pre-trained model (GES-92) | The same windows, then `Normalizer` fitted on the training sessions | Zero mean and unit variance per receiver and subcarrier, the usual input of a trained network. |
+All three recognizers (threshold reference GES-88, from-scratch model GES-89, pre-trained model
+GES-92) take the windows of `load_windows(paths, cfg)` with the same `WindowConfig`, so that
+they are compared on the same input:
 
-All recognizers take the same `WindowConfig` (one value of `per_packet_gain` for all), so that
-they are compared on the same input. Each window set keeps its settings in `Windows.config`;
-`Normalizer` saves them with the statistics and refuses windows made with other settings, so
-the real-time service cannot use a different setting by mistake.
+- **Per-packet gain only here.** The recognizers had their own per-packet step; it is switched
+  off in them (GES-88/89/92), and `per_packet_gain` decides it for all three. The on/off
+  comparison on the validation split of the first dataset sessions therefore covers all models.
+- **The windows stay positive** (around 1 with `relative`), as the recognizers check.
+- **`Normalizer` is optional.** A model that normalizes each window itself does not need it: the
+  per-window z-score of GES-89 cancels it exactly. A model without its own normalization fits it
+  on the training sessions only and saves it for evaluation and the real-time service.
+
+Each window set keeps its settings in `Windows.config`. `Normalizer` saves them with the
+statistics and refuses windows whose values or size differ (rate, number of steps, per-packet
+gain, relative), and windows or statistics without settings. Where the windows start does not
+matter, so sliding 3 s windows of the real-time service fit statistics from whole trials.
 
 ## Windows left out
 
@@ -61,6 +68,7 @@ Each left-out window is listed in `Windows.skipped` with its session, trial and 
 | `missing_ids` | Fewer than 80 % of the expected sender ids (`max_missing_fraction` 0.2; expected = id rate x window length). |
 | `warm_up` | The window holds one of the first 100 records of the stream, or after a `receiver_restarted` or `receiver_reconnected` event (gain warm-up, contract Section 1). |
 | `sender_restart` | The sender ids go back inside the window. |
+| `short_cue` | The cue window is more than 50 ms shorter than `cue_s`. |
 
 ## Command line
 
@@ -69,11 +77,12 @@ From the repository root, with `src` on the Python path:
 ```
 python -m gestura.processing "<private folder>\Gestura CSI Recordings"
 python -m gestura.processing "<private folder>\Gestura CSI Recordings" --out "<private folder>\windows.npz"
+python -m gestura.processing "<private folder>\Gestura CSI Recordings" --per-packet-gain
 ```
 
-It prints the windows per class and the left-out windows per session. `--out` saves X and the
-labels (not normalized); it is refused inside the repository, because windows of real sessions
-are participant data.
+It prints the windows per class and the left-out windows per session. `--out` saves X, the
+labels (not normalized) and the window settings; it is refused inside the repository, because
+windows of real sessions are participant data.
 
 ## Synthetic sessions for tests and model code
 
@@ -96,7 +105,8 @@ collection pull requests are merged.
 ## Checked
 
 - `tests/processing/test_windows.py`: window count, labels and shape; windows hold their own
-  trial's signal; left-out windows; sliding windows; per-packet gain; push as one short movement;
+  trial's signal; left-out windows; cue windows a few ms long or short; sliding windows; per-packet
+  gain; push as one short movement;
   normalization from training sessions only, and refused for windows with other settings; the
   fixed subcarrier list.
 - GES-80 hardware session (Windows, one receiver, kept outside the repository): 50 trials gave 50

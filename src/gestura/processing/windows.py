@@ -11,8 +11,10 @@ For each trial of a session:
    the reader gives one host timestamp to all lines read in one chunk, so the host time is a
    coarse clock, while the sender sends ids at a steady rate (contract Section 1).
 3. The amplitude of the 52 used LLTF subcarriers (-26..-1, 1..26) is resampled on the id axis
-   to a fixed rate (default 50 Hz, so a 3 s cue window gives 150 steps). Missing ids are filled
-   by linear interpolation.
+   to a fixed rate (default 50 Hz). The window has the configured length, not the measured one:
+   the flow stops the cue after a sleep that can wake a few ms late, so a cue window lasts for
+   example 3.011 s; the window is its first `cue_s` = 3 s, always 150 steps. Missing ids are
+   filled by linear interpolation.
 4. Optional (`per_packet_gain`): each packet is divided by its mean over the subcarriers, which
    removes the level that changes from packet to packet for all subcarriers together. This is
    done on the records, before step 3.
@@ -42,6 +44,7 @@ LLTF_SLOTS = np.array([64 + k if k < 0 else k for k in SUBCARRIERS])
 PLUS_ONE = SUBCARRIERS.index(1)  # slot 1: inside the first four bytes when first_word is 1
 WARMUP_RECORDS = 100             # contract Section 1: gain fixed from the 100th packet after boot
 CUE_S = 3.0                      # cue window of the recording flow (GES-71)
+SHORT_CUE_S = 0.05               # a cue window this much shorter than cue_s is left out
 RESTART_KINDS = ("receiver_restarted", "receiver_reconnected")
 
 SKIP_REASONS = {
@@ -50,13 +53,15 @@ SKIP_REASONS = {
     "missing_ids": "more than `max_missing_fraction` of the expected sender ids are missing",
     "warm_up": "the window holds gain warm-up records (first 100 after a restart or reconnect)",
     "sender_restart": "the sender ids go back inside the window (sender restarted)",
+    "short_cue": "the cue window is more than 50 ms shorter than the configured `cue_s`",
 }
 
 
 @dataclass(frozen=True)
 class WindowConfig:
     rate_hz: float = 50.0                  # output samples per second
-    length_s: Optional[float] = None       # None: one window per trial, the whole cue window
+    cue_s: float = CUE_S                   # nominal cue window of the recording flow
+    length_s: Optional[float] = None       # None: one window per trial, the first cue_s seconds
     step_s: Optional[float] = None         # with length_s: start-to-start distance (sliding)
     max_missing_fraction: float = 0.2
     per_packet_gain: bool = False          # divide each packet by its mean over the subcarriers
@@ -64,6 +69,24 @@ class WindowConfig:
 
     def steps(self, duration_s):
         return int(round(duration_s * self.rate_hz))
+
+    @property
+    def window_s(self):
+        return self.length_s if self.length_s is not None else self.cue_s
+
+    @property
+    def n_steps(self):
+        """Time steps of every window: fixed by the settings, never by a measured duration."""
+        return self.steps(self.window_s)
+
+    def value_key(self):
+        """The settings that change the values and the size of a window (checked by Normalizer).
+
+        Where the windows start (`length_s` versus `step_s`) and which windows are left out do
+        not change the values, so sliding windows of the training length fit the same statistics.
+        """
+        return {"rate_hz": self.rate_hz, "n_steps": self.n_steps,
+                "per_packet_gain": self.per_packet_gain, "relative": self.relative}
 
 
 @dataclass
@@ -211,7 +234,7 @@ def session_dirs(path):
 # -- windows --------------------------------------------------------------------------------
 def _segments(start_ns, end_ns, cfg):
     if cfg.length_s is None:
-        return [(start_ns, end_ns)]
+        return [(start_ns, start_ns + int(cfg.cue_s * 1e9))]
     length, step = int(cfg.length_s * 1e9), int((cfg.step_s or cfg.length_s) * 1e9)
     return [(t, t + length) for t in range(start_ns, end_ns - length + 1, step)]
 
@@ -239,7 +262,7 @@ def _window(stream, start_ns, end_ns, cfg):
     # The id that belongs to the window start: every record says id - rate * (t - start); the
     # median of these is robust to the coarse host timestamps.
     id_at_start = float(np.median(ids - stream.id_rate_hz * (host_ns - start_ns) / 1e9))
-    steps = cfg.steps(duration_s)
+    steps = cfg.n_steps
     target = id_at_start + stream.id_rate_hz * np.arange(steps) / cfg.rate_hz
     out = np.empty((steps, amp.shape[1]), dtype=np.float32)
     for s in range(amp.shape[1]):
@@ -258,7 +281,11 @@ def make_windows(session, cfg=WindowConfig()):
         if t["failed"].strip().lower() == "true":
             skipped.append({"session_id": session.session_id, "trial_id": tid, "reason": "failed_trial"})
             continue
-        for a, b in _segments(int(t["cue_start_monotonic_ns"]), int(t["cue_end_monotonic_ns"]), cfg):
+        cue_start, cue_end = int(t["cue_start_monotonic_ns"]), int(t["cue_end_monotonic_ns"])
+        if (cue_end - cue_start) / 1e9 < cfg.cue_s - SHORT_CUE_S:
+            skipped.append({"session_id": session.session_id, "trial_id": tid, "reason": "short_cue"})
+            continue
+        for a, b in _segments(cue_start, cue_end, cfg):
             per_rx, reason = [], None
             for rid in rids:
                 w, reason = _window(session.receivers[rid], a, b, cfg)
@@ -273,19 +300,11 @@ def make_windows(session, cfg=WindowConfig()):
             tids.append(tid)
             labels.append(t["class_label"])
             starts.append(a)
-    duration = cfg.length_s if cfg.length_s is not None else (_cue_duration_s(session) or CUE_S)
-    shape = (0, len(rids), cfg.steps(duration), len(SUBCARRIERS))
+    shape = (0, len(rids), cfg.n_steps, len(SUBCARRIERS))
     X = np.stack(xs).astype(np.float32) if xs else np.zeros(shape, dtype=np.float32)
     return Windows(X, np.array(sids, dtype=object), np.array(tids, dtype=np.int64),
                    np.array(labels, dtype=object), np.array(starts, dtype=np.int64), rids,
                    cfg.rate_hz, SUBCARRIERS, skipped, cfg)
-
-
-def _cue_duration_s(session):
-    if not session.trials:
-        return None
-    t = session.trials[0]
-    return (int(t["cue_end_monotonic_ns"]) - int(t["cue_start_monotonic_ns"])) / 1e9
 
 
 def load_windows(paths, cfg=WindowConfig()):

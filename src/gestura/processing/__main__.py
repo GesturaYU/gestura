@@ -8,9 +8,11 @@ saves X and the labels (not normalized) for inspection; it must be outside the r
 because windows of real sessions are participant data.
 """
 import argparse
+import json
 import os
 import sys
 from collections import Counter
+from dataclasses import asdict
 
 import numpy as np
 
@@ -31,12 +33,14 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("paths", nargs="+")
     p.add_argument("--rate", type=float, default=50.0, help="output samples per second (default 50)")
+    p.add_argument("--per-packet-gain", action="store_true",
+                   help="divide each packet by its mean over the subcarriers (see README)")
     p.add_argument("--out", help=".npz file outside the repository")
     args = p.parse_args(argv)
     if args.out and _inside(args.out, REPO_ROOT):
         p.error("--out is inside the repository; windows of real sessions stay in private storage")
 
-    cfg = WindowConfig(rate_hz=args.rate)
+    cfg = WindowConfig(rate_hz=args.rate, per_packet_gain=args.per_packet_gain)
     dirs = [d for path in args.paths for d in session_dirs(path)]
     if not dirs:
         sys.exit("no session found")
@@ -49,11 +53,13 @@ def main(argv=None):
         print(f"{os.path.basename(d)}: {len(w)} windows ({per_class or 'none'}); "
               f"left out: {skipped or 'none'}")
     allw = Windows.concat(parts)
-    print(f"X shape {allw.X.shape} (windows, receivers, time steps, subcarriers), {cfg.rate_hz:g} Hz")
+    print(f"X shape {allw.X.shape} (windows, receivers, time steps, subcarriers), {cfg.rate_hz:g} Hz, "
+          f"per-packet gain {'on' if cfg.per_packet_gain else 'off'}")
     if args.out:
         np.savez_compressed(args.out, X=allw.X, session_id=allw.session_id.astype(str),
                             trial_id=allw.trial_id, class_label=allw.class_label.astype(str),
-                            receiver_ids=np.array(allw.receiver_ids), subcarriers=np.array(allw.subcarriers))
+                            receiver_ids=np.array(allw.receiver_ids), subcarriers=np.array(allw.subcarriers),
+                            window_config=np.array(json.dumps(asdict(cfg))))
         print(f"saved {args.out}")
     return 0
 

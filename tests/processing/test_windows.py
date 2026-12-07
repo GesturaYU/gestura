@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from gestura.dataset.validate import validate_session
-from gestura.processing import Normalizer, SUBCARRIERS, WindowConfig, load_session, load_windows, make_windows
+from gestura.processing import Normalizer, SUBCARRIERS, WindowConfig, Windows, load_session, load_windows, make_windows
 from gestura.processing.__main__ import _inside, main
 from gestura.processing.synthetic import make_synthetic_session
 from gestura.processing.windows import amplitude
@@ -127,11 +127,74 @@ def test_push_is_one_short_movement(session_dir):
 
 def test_statistics_refuse_windows_made_with_other_settings(tmp_path, session_dir):
     norm = Normalizer.fit(load_windows(session_dir), [load_session(session_dir).session_id])
-    with pytest.raises(ValueError, match="per_packet_gain=True"):
+    with pytest.raises(ValueError, match="per_packet_gain True"):
         norm.transform(load_windows(session_dir, WindowConfig(per_packet_gain=True)))
+    with pytest.raises(ValueError, match="n_steps 50"):
+        norm.transform(load_windows(session_dir, WindowConfig(length_s=1.0, step_s=0.5)))
     path = tmp_path / "norm.json"
     norm.save(path)
     assert Normalizer.load(path).window_config == WindowConfig()
+
+
+def test_statistics_fit_sliding_windows_of_the_training_length(session_dir):
+    # The real-time service slides a 3 s window: same values and size as the training windows.
+    norm = Normalizer.fit(load_windows(session_dir), [load_session(session_dir).session_id])
+    sliding = norm.transform(load_windows(session_dir, WindowConfig(length_s=3.0, step_s=0.5)))
+    assert sliding.X.shape[2] == 150 and len(sliding) == 8  # one 3 s window fits a 3 s cue
+
+
+def test_windows_or_statistics_without_settings_are_refused(tmp_path, session_dir):
+    w = load_windows(session_dir)
+    sid = load_session(session_dir).session_id
+    bare = w.select(np.ones(len(w), dtype=bool))
+    bare.config = None
+    with pytest.raises(ValueError, match="no WindowConfig"):
+        Normalizer.fit(bare, [sid])
+    norm = Normalizer.fit(w, [sid])
+    with pytest.raises(ValueError, match="no WindowConfig"):
+        norm.transform(bare)
+    old = norm.to_dict()
+    del old["window_config"]  # a file saved before the settings were stored
+    with pytest.raises(ValueError, match="fit them again"):
+        Normalizer.from_dict(old).transform(w)
+
+
+def test_select_concat_and_transform_keep_the_settings(session_dir):
+    cfg = WindowConfig(per_packet_gain=True)
+    w = load_windows(session_dir, cfg)
+    sid = load_session(session_dir).session_id
+    assert w.config == cfg
+    assert w.of_sessions([sid]).config == cfg
+    assert w.select(w.class_label == "push").config == cfg
+    assert Windows.concat([w, w]).config == cfg
+    assert Normalizer.fit(w, [sid]).transform(w).config == cfg
+    with pytest.raises(ValueError, match="settings"):
+        Windows.concat([w, load_windows(session_dir)])
+
+
+def test_a_cue_window_a_few_ms_long_or_short_keeps_150_steps(tmp_path, session_dir):
+    # The flow stops the cue after a sleep that can wake late on Windows (review of PR #18).
+    import csv
+    import shutil
+    copy = tmp_path / "s"
+    shutil.copytree(session_dir, copy)
+    path = copy / "trials.csv"
+    with open(path, encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+        columns = list(rows[0])
+    change_ms = {2: 11, 3: 25, 5: -20, 6: -200}  # trial id -> change of the cue end
+    for r in rows:
+        r["cue_end_monotonic_ns"] = str(int(r["cue_end_monotonic_ns"]) + change_ms.get(int(r["trial_id"]), 0) * 10**6)
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, columns, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+    w = load_windows(str(copy))
+    assert w.X.shape == (7, 1, 150, 52)
+    assert w.skipped == [{"session_id": load_session(str(copy)).session_id, "trial_id": 6, "reason": "short_cue"}]
+    original = load_windows(session_dir)
+    for tid in (2, 3, 5):  # same window as before: the first 3 s after the start beep
+        assert np.allclose(w.X[w.trial_id == tid], original.X[original.trial_id == tid], atol=0.05)
 
 
 def test_amplitude_takes_the_used_lltf_subcarriers_in_order():
@@ -163,6 +226,13 @@ def test_cli_summarizes_and_refuses_output_in_the_repository(session_dir, tmp_pa
     assert np.load(tmp_path / "w.npz", allow_pickle=False)["X"].shape == (8, 1, 150, 52)
     with pytest.raises(SystemExit):
         main([session_dir, "--out", os.path.join(os.path.dirname(__file__), "w.npz")])
+
+
+def test_cli_per_packet_gain_and_saved_settings(session_dir, tmp_path, capsys):
+    assert main([session_dir, "--per-packet-gain", "--out", str(tmp_path / "w.npz")]) == 0
+    assert "per-packet gain on" in capsys.readouterr().out
+    saved = np.load(tmp_path / "w.npz", allow_pickle=False)
+    assert WindowConfig(**json.loads(str(saved["window_config"]))) == WindowConfig(per_packet_gain=True)
 
 
 def test_a_continuous_recording_gives_no_windows_and_does_not_stop_the_dataset(tmp_path):
