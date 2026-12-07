@@ -15,9 +15,11 @@ Rule, applied in this order:
   3. strong fluctuation                               -> slow_wave, otherwise push
 
 Features, computed per window without learned statistics:
-  - each packet of each receiver is divided by its mean amplitude over that receiver's
-    subcarriers, which removes the gain that each receiver applies to a whole packet
-    (every ESP32 has its own AGC);
+  - optionally (per_packet_gain=True), each packet of each receiver is divided by its mean
+    amplitude over that receiver's subcarriers, which removes the gain that each receiver
+    applies to a whole packet (every ESP32 has its own AGC). This is off by default because
+    the shared WindowConfig (GES-87) owns this step; doing it here as well would apply it
+    twice, and it would fail on windows that its Normalizer has z-scored (negative values);
   - the subcarriers of all receivers are then taken together: the main fluctuation is
     the first principal component over them;
   - zero-crossing rate and dominant frequency are taken from that component, and the
@@ -32,7 +34,10 @@ CLASS_LABELS = ("push", "slow_wave", "fast_wave", "no_gesture")
 FREQ_BAND_HZ = (0.3, 6.0)  # waves are about 1 Hz (slow) and 3 Hz (fast)
 FREQ_STEP_HZ = 0.05  # grid on which the dominant frequency is read
 REFINE_ROUNDS = 3
-FLAT_STRENGTH = 1e-9  # below this the window has no fluctuation (rounding level)
+# Below this the window has no fluctuation. It is in input units: ratios near 1 with the gain
+# step, raw amplitude or z-scores without it; all are far above it. A constant window gives
+# exactly zero, as the time mean of equal values is exact.
+FLAT_STRENGTH = 1e-9
 
 
 def _check_windows(x):
@@ -66,6 +71,13 @@ def check_rate(rate_hz):
     return float(rate_hz)
 
 
+def check_gain_flag(per_packet_gain):
+    """The per-packet gain switch must be a plain bool, so that 0, 1 or "no" are not guessed."""
+    if not isinstance(per_packet_gain, bool):
+        raise ValueError(f"per_packet_gain must be True or False, got {per_packet_gain!r}")
+    return per_packet_gain
+
+
 def packet_gain(x):
     """Mean amplitude of every packet of every receiver over its subcarriers.
 
@@ -91,8 +103,13 @@ def _check_labels(y, n):
     return y
 
 
-def window_features(x, rate_hz):
-    """Return zero-crossing rate (1/s), dominant frequency (Hz) and fluctuation strength."""
+def window_features(x, rate_hz, per_packet_gain=False):
+    """Return zero-crossing rate (1/s), dominant frequency (Hz) and fluctuation strength.
+
+    With per_packet_gain=True every packet is first divided by its mean over the subcarriers
+    (positive amplitude needed); otherwise the values are used as given and may be negative.
+    """
+    check_gain_flag(per_packet_gain)
     x = _check_windows(x)
     n, n_receivers, length, n_subcarriers = x.shape
     freqs = np.fft.rfftfreq(length, d=1.0 / rate_hz) if length > 0 else np.empty(0)
@@ -101,12 +118,22 @@ def window_features(x, rate_hz):
         raise ValueError(f"window of {length / rate_hz:.2f} s is too short for the "
                          f"{FREQ_BAND_HZ[0]}-{FREQ_BAND_HZ[1]} Hz band")
 
-    # Gain removed per receiver, then all subcarriers of all receivers side by side.
-    z = (x / packet_gain(x)).transpose(0, 2, 1, 3).reshape(n, length, n_receivers * n_subcarriers)
-    z = z - z.mean(axis=1, keepdims=True)
+    if per_packet_gain:
+        x = x / packet_gain(x)  # gain removed per receiver
+    # All subcarriers of all receivers side by side.
+    z = x.transpose(0, 2, 1, 3).reshape(n, length, n_receivers * n_subcarriers)
+    # Without the gain step the values are not bounded near 1, so the time mean and the
+    # variance can overflow; that is an error, not an infinite (or NaN) strength.
+    with np.errstate(over="ignore", invalid="ignore"):
+        z = z - z.mean(axis=1, keepdims=True)
+        strength = z.std(axis=1).mean(axis=1)
+    if not (np.all(np.isfinite(z)) and np.all(np.isfinite(strength))):
+        raise ValueError("amplitude values are too large to take their variance over time")
 
-    strength = z.std(axis=1).mean(axis=1)
-
+    # Zero crossings and frequency do not depend on scale. Each window is scaled to a largest
+    # value of 1 before reading them, so that the spectrum power cannot overflow.
+    peak = np.abs(z).max(axis=(1, 2))
+    z = z / np.where(peak > 0, peak, 1.0)[:, None, None]
     pc1 = np.empty((n, length))
     for i in range(n):
         u, s, _ = np.linalg.svd(z[i], full_matrices=False)
@@ -162,8 +189,9 @@ def _best_split(values, positive):
 
 
 class ThresholdRecognizer:
-    def __init__(self, rate_hz):
+    def __init__(self, rate_hz, *, per_packet_gain=False):
         self.rate_hz = check_rate(rate_hz)
+        self.per_packet_gain = check_gain_flag(per_packet_gain)
         self.thresholds_ = None
 
     def fit(self, x_train, y_train, x_val, y_val):
@@ -179,7 +207,7 @@ class ThresholdRecognizer:
         if missing:
             raise ValueError(f"validation windows have no examples of: {missing}")
 
-        zcr, dominant, strength = window_features(x_val, self.rate_hz)
+        zcr, dominant, strength = window_features(x_val, self.rate_hz, self.per_packet_gain)
 
         # Start each threshold on its own decision, then refine all three for macro-F1.
         gesture = y_val != "no_gesture"
@@ -212,7 +240,7 @@ class ThresholdRecognizer:
         """Return one class label per window."""
         if self.thresholds_ is None:
             raise RuntimeError("call fit before predict")
-        zcr, dominant, strength = window_features(x, self.rate_hz)
+        zcr, dominant, strength = window_features(x, self.rate_hz, self.per_packet_gain)
         th = self.thresholds_
         return _apply(zcr, dominant, strength,
                       th["zero_crossing_hz"], th["dominant_hz"], th["strength"]).astype(str)
