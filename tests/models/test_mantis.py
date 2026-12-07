@@ -99,6 +99,9 @@ def test_a_rate_that_is_not_a_positive_number_is_an_error(rate_hz):
     {"seed": 1.5},
     {"seed": True},
     {"weights": 3},
+    {"per_packet_gain": 1},  # a plain bool only, so that 0, 1 or "no" are not guessed
+    {"per_packet_gain": "no"},
+    {"per_packet_gain": None},
 ])
 def test_invalid_settings_give_a_clear_error(setting):
     name = next(iter(setting))
@@ -236,7 +239,7 @@ def test_the_projection_is_the_package_projector_fitted_on_the_training_windows(
     from mantis.adapters import MultichannelProjector
     x_train, y_train, x_val, y_val = data(11)
     rec = MantisRecognizer(rate_hz=RATE_HZ, **TINY).fit(x_train, y_train, x_val, y_val)
-    z = mantis_module._prepare(x_train)[0]  # (windows, channels, time)
+    z = mantis_module._prepare(x_train, False)[0]  # (windows, channels, time)
     reference = MultichannelProjector(2, base_projector="pca")
     reference.fit(z)
     np.testing.assert_allclose(mantis_module._project(z, *rec.projection_), reference.transform(z),
@@ -310,7 +313,7 @@ def test_more_channels_than_the_windows_have_is_an_error():
 
 
 def test_a_gain_change_per_packet_does_not_change_the_prediction():
-    rec = fitted(seed=5)
+    rec = fitted(seed=5, per_packet_gain=True)
     x = _windows(1)
     gain = np.random.default_rng(19).uniform(0.5, 2.0, (x.shape[0], x.shape[1], 1))
     np.testing.assert_allclose(rec.predict_proba(x * gain), rec.predict_proba(x),
@@ -402,7 +405,7 @@ def test_a_split_without_every_class_is_an_error(split):
 
 def test_two_receivers_are_trained_and_a_gain_change_on_one_does_not_matter():
     x_train, y_train, x_val, y_val = data(23, n_subcarriers=2 * N_SUB)
-    rec = MantisRecognizer(rate_hz=RATE_HZ, **TINY)
+    rec = MantisRecognizer(rate_hz=RATE_HZ, per_packet_gain=True, **TINY)
     rec.fit(split_receivers(x_train, 2), y_train, split_receivers(x_val, 2), y_val)
     x = split_receivers(_windows(n_subcarriers=2 * N_SUB), 2)
     changed = x.copy()
@@ -706,7 +709,7 @@ def test_the_frozen_head_is_the_sklearn_scaler_and_logistic_regression():
     rec = MantisRecognizer(rate_hz=RATE_HZ, **TINY).fit(x_train, y_train, x_val, y_val)
 
     def embed(x):
-        z = mantis_module._prepare(x)[0]
+        z = mantis_module._prepare(x, False)[0]
         return rec._embed(mantis_module._resize(mantis_module._project(z, *rec.projection_)))
     e_train = embed(x_train).double().numpy()
     scaler = StandardScaler().fit(e_train)
@@ -718,9 +721,9 @@ def test_the_frozen_head_is_the_sklearn_scaler_and_logistic_regression():
     np.testing.assert_allclose(rec.predict_proba(x_test), expected, atol=1e-5)
 
 
-def test_every_channel_is_centred_in_time_within_its_window():
+def test_with_the_gain_step_every_channel_is_centred_in_time_within_its_window():
     x = split_receivers(_windows(1, n_subcarriers=2 * N_SUB), 2)
-    z, _ = mantis_module._prepare(x)
+    z, _ = mantis_module._prepare(x, per_packet_gain=True)
     np.testing.assert_allclose(z.mean(axis=2), 0.0, atol=1e-12)
     # Otherwise only the gain is removed: the fluctuation over time is kept unchanged.
     gained = x / x.mean(axis=3, keepdims=True)
@@ -814,4 +817,185 @@ def test_a_run_record_with_a_bad_weights_setting_is_rejected(trained, tmp_path, 
     record["settings"]["weights"] = value
     (tmp_path / mantis_module.RECORD_FILE).write_text(json.dumps(record), encoding="utf-8")
     with pytest.raises(ValueError, match="weights"):
+        MantisRecognizer.load(tmp_path)
+
+
+# The per-packet gain step is a switch, off by default: the shared WindowConfig (GES-87) owns
+# it, and its Normalizer z-scores windows, which then have negative values.
+
+@pytest.fixture(scope="module")
+def trained_with_gain():
+    return MantisRecognizer(rate_hz=RATE_HZ, seed=12, per_packet_gain=True, **TINY).fit(*data(112))
+
+
+BOTH = ["trained", "trained_with_gain"]  # without and with the per-packet gain step
+
+
+def _centred_per_channel(x):
+    """Each subcarrier of each receiver centred in time, as (windows, receivers * subcarriers,
+    time); no gain step and no scaling."""
+    x = x if x.ndim == 4 else x[:, None]
+    z = x - x.mean(axis=2, keepdims=True)
+    n, r, t, s = z.shape
+    return z.transpose(0, 1, 3, 2).reshape(n, r * s, t)
+
+
+def _with_packet_gain(x, seed):
+    """x with every packet of every receiver scaled by its own factor (ESP32 AGC)."""
+    gain = np.random.default_rng(seed).uniform(0.5, 2.0, x.shape[:-1] + (1,))
+    return x * gain
+
+
+def _training_z_score(x_train):
+    """A per-channel affine map with statistics of the training windows only, like the
+    shared Normalizer: (x - mean) / std per receiver and subcarrier."""
+    mean = x_train.mean(axis=(0, 1), keepdims=True)
+    std = x_train.std(axis=(0, 1), keepdims=True)
+    return lambda x: (x - mean) / std, std
+
+
+def test_the_per_packet_gain_step_is_off_by_default():
+    assert MantisRecognizer(rate_hz=RATE_HZ).settings["per_packet_gain"] is False
+
+
+@pytest.mark.parametrize("n_receivers", [1, 2])
+def test_without_the_gain_step_packets_are_only_centred(n_receivers):
+    x = _with_packet_gain(split_receivers(_windows(3, n_subcarriers=2 * N_SUB), n_receivers), 160)
+    off, _ = mantis_module._prepare(x, per_packet_gain=False)
+    np.testing.assert_allclose(off, _centred_per_channel(x), rtol=1e-12, atol=1e-12)
+    on, _ = mantis_module._prepare(x, per_packet_gain=True)
+    assert not np.allclose(off, on, atol=1e-2)
+
+
+def test_a_packet_gain_change_matters_only_without_the_gain_step(trained, trained_with_gain):
+    x = _windows(2)
+    changed = _with_packet_gain(x, 161)
+    np.testing.assert_allclose(trained_with_gain.predict_proba(changed),
+                               trained_with_gain.predict_proba(x), rtol=1e-4, atol=1e-5)
+    assert not np.allclose(trained.predict_proba(changed), trained.predict_proba(x), atol=1e-4)
+
+
+def test_without_the_gain_step_a_per_channel_scale_reaches_the_projection(trained):
+    # Unlike the CNN, each channel is only centred (no per-window scaling) before the PCA, so
+    # the Normalizer's 1/std per channel changes the input: the offset goes, the scale stays.
+    # Predictions on raw and on z-scored windows may then differ; both must run.
+    x_train, _, _, _ = data(112)  # the data of the trained fixture (seed 12)
+    normalize, std = _training_z_score(x_train)
+    x = _windows(2)
+    raw, _ = mantis_module._prepare(x, per_packet_gain=False)
+    scaled, _ = mantis_module._prepare(normalize(x), per_packet_gain=False)
+    np.testing.assert_allclose(scaled, raw / std.reshape(1, -1, 1), rtol=1e-9, atol=1e-9)
+    for windows in (x, normalize(x)):
+        proba = trained.predict_proba(windows)
+        assert np.all(np.isfinite(proba))
+        np.testing.assert_allclose(proba.sum(axis=1), 1.0, rtol=1e-5)
+
+
+@pytest.mark.parametrize("mode", ["frozen", "finetune"])
+def test_without_the_gain_step_z_scored_windows_with_negative_values_train_and_predict(mode):
+    x_train, y_train, x_val, y_val = data(162)
+    normalize, _ = _training_z_score(x_train)
+    z_train, z_val = normalize(x_train), normalize(x_val)
+    assert z_train.min() < 0 and z_val.min() < 0
+    rec = MantisRecognizer(rate_hz=RATE_HZ, seed=5, mode=mode, **TINY)
+    rec.fit(z_train, y_train, z_val, y_val)
+    x_test = normalize(_windows(2))
+    proba = rec.predict_proba(x_test)
+    assert np.all(np.isfinite(proba))
+    np.testing.assert_allclose(proba.sum(axis=1), 1.0, rtol=1e-5)
+    assert set(rec.predict(x_test)) <= set(CLASS_LABELS)
+
+
+@pytest.mark.parametrize("model", BOTH)
+@pytest.mark.parametrize("level", [10.0, 0.0, -3.0])
+def test_a_window_without_any_motion_gets_a_label_not_a_crash(model, level, request):
+    # Zero and negative levels are only valid input without the gain step.
+    rec = request.getfixturevalue(model)
+    flat = np.full((1, 150, N_SUB), level)
+    if rec.settings["per_packet_gain"] and level <= 0:
+        with pytest.raises(ValueError, match="positive"):
+            rec.predict(flat)
+        return
+    proba = rec.predict_proba(flat)
+    assert np.all(np.isfinite(proba))
+    assert rec.predict(flat)[0] in CLASS_LABELS
+
+
+@pytest.mark.parametrize("model", BOTH)
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_missing_or_infinite_values_are_rejected_with_and_without_the_gain_step(model, value,
+                                                                                request):
+    x = _windows()
+    x[0, 10, 2] = value
+    with pytest.raises(ValueError, match="finite"):
+        request.getfixturevalue(model).predict(x)
+
+
+def _huge(kind):
+    x = _windows()
+    if kind == "encoder":  # finite in float64, but beyond what the 32-bit encoder can take
+        x[0, 10, 3] = 1e30
+    elif kind == "variance":  # the squares of the deviations overflow
+        x[0, 10, 3] = 1e200
+    elif kind == "mean":  # the sum over time overflows
+        x[0, :, 3] = 1.5e308
+    elif kind == "deviation":  # value minus time mean overflows
+        x[0, :, 3] = np.where(np.arange(150) % 2 == 0, 1.7e308, -1.7e308)
+    return x
+
+
+@pytest.mark.parametrize("kind", ["encoder", "variance", "mean", "deviation"])
+def test_huge_values_without_the_gain_step_give_a_clear_error_not_nan(trained, kind,
+                                                                      monkeypatch):
+    # Without the gain step the values are used as given, so nothing bounds them near 1.
+    # Nothing may reach the PCA or the encoder.
+    def never(*args, **kwargs):
+        raise AssertionError("huge values reached the projection")
+    with pytest.raises(ValueError, match="too large"):
+        trained.predict(_huge(kind))
+    x_train, y_train, x_val, y_val = data(79)
+    x_train[0] = _huge(kind)[0]
+    monkeypatch.setattr(mantis_module, "_fit_projection", never)
+    with pytest.raises(ValueError, match="too large"):
+        MantisRecognizer(rate_hz=RATE_HZ, **TINY).fit(x_train, y_train, x_val, y_val)
+
+
+def test_realistic_amplitudes_without_the_gain_step_are_accepted(trained):
+    # Raw CSI amplitudes are at most a few hundred; the bound must leave them alone.
+    proba = trained.predict_proba(_windows() * 1000.0)
+    assert np.all(np.isfinite(proba))
+
+
+@pytest.mark.parametrize("model", BOTH)
+def test_a_saved_model_keeps_its_gain_setting(model, request, tmp_path):
+    rec = request.getfixturevalue(model)
+    rec.save(tmp_path, dataset_version="synthetic-v1")
+    assert _record(tmp_path)["settings"]["per_packet_gain"] is rec.settings["per_packet_gain"]
+    loaded = MantisRecognizer.load(tmp_path)
+    assert loaded.settings["per_packet_gain"] is rec.settings["per_packet_gain"]
+    x = _with_packet_gain(_windows(2), 164)
+    np.testing.assert_array_equal(loaded.predict_proba(x), rec.predict_proba(x))
+
+
+def test_a_run_saved_before_the_gain_setting_loads_with_the_gain_step(trained_with_gain,
+                                                                     tmp_path):
+    # Runs saved before the switch always divided by the packet gain.
+    trained_with_gain.save(tmp_path, dataset_version="synthetic-v1")
+    record = _record(tmp_path)
+    del record["settings"]["per_packet_gain"]
+    (tmp_path / mantis_module.RECORD_FILE).write_text(json.dumps(record), encoding="utf-8")
+    loaded = MantisRecognizer.load(tmp_path)
+    assert loaded.settings["per_packet_gain"] is True
+    x = _with_packet_gain(_windows(2), 165)
+    np.testing.assert_array_equal(loaded.predict_proba(x), trained_with_gain.predict_proba(x))
+
+
+@pytest.mark.parametrize("value", ["yes", 1, 0, None])
+def test_a_gain_setting_that_is_not_true_or_false_in_the_run_record_is_an_error(trained, tmp_path,
+                                                                               value):
+    trained.save(tmp_path, dataset_version="synthetic-v1")
+    record = _record(tmp_path)
+    record["settings"]["per_packet_gain"] = value
+    (tmp_path / mantis_module.RECORD_FILE).write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ValueError, match="per_packet_gain"):
         MantisRecognizer.load(tmp_path)

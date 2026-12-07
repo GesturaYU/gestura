@@ -10,10 +10,15 @@ the shared window step (GES-87), or (windows, time, subcarriers) for one receive
 at a fixed rate. The window shape is fixed for the trained model.
 
 Steps, in this order:
-  1. each packet of each receiver is divided by its mean amplitude over that receiver's
-     subcarriers (every ESP32 has its own AGC); every subcarrier is then centred in time
-     within its window. The subcarriers of all receivers are the channels (receivers x
-     subcarriers), 52-108 per receiver.
+  1. optionally (per_packet_gain=True), each packet of each receiver is divided by its mean
+     amplitude over that receiver's subcarriers (every ESP32 has its own AGC). This is off
+     by default because the shared WindowConfig (GES-87) owns this step; doing it here as
+     well would apply it twice, and it would fail on windows that its Normalizer has
+     z-scored (negative values). Every subcarrier is then centred in time within its
+     window, but not scaled, so a per-channel scale such as the Normalizer's 1/std does
+     change what the PCA sees (unlike the CNN, whose per-window z-score removes it). The
+     subcarriers of all receivers are the channels (receivers x subcarriers), 52-108 per
+     receiver.
   2. channel reduction: Mantis encodes every channel on its own, so 100 or more channels
      would cost 100 or more encoder passes per window and give a very long feature vector
      for a few hundred windows. A PCA over channels (the package's MultichannelProjector)
@@ -77,8 +82,8 @@ from torch import nn
 from gestura.models.cnn import (DEVICES, MAX_SEED, _check_same_shape, _class_weights,
                                 _code_state, _missing_classes, _number, _positive_int, _seeded,
                                 _threads)
-from gestura.models.threshold import (CLASS_LABELS, _check_labels, _check_windows, check_rate,
-                                      macro_f1, packet_gain)
+from gestura.models.threshold import (CLASS_LABELS, _check_labels, _check_windows,
+                                      check_gain_flag, check_rate, macro_f1, packet_gain)
 
 MODEL_NAME = "mantis"
 MODES = ("frozen", "finetune")
@@ -86,6 +91,12 @@ SEQ_LEN = 512  # Mantis pre-training length; the encoder needs a multiple of its
 EMBED_DIM = 256  # length of the vector the encoder gives per channel
 MIN_SAMPLES = 2  # a window needs two time samples to be interpolated
 C_GRID = (0.01, 0.1, 1.0, 10.0, 100.0)  # logistic regression regularisation, frozen mode
+# Largest deviation from the time mean that is passed on. The encoder computes in 32-bit floats
+# and takes variances of its input (and of its difference) over 512 samples; after the PCA a
+# value can grow by 2 * sqrt(channels). 1e12 keeps those sums far below the float32 limit
+# (3.4e38) for any channel count up to many thousands, while CSI amplitudes are at most a few
+# hundred and Normalizer output a few tens.
+MAX_DEVIATION = 1e12
 HF_REPO_ID = "paris-noah/Mantis-8M"
 RANDOM_INIT = "random-init"
 PRETRAINED_FILE = "model.safetensors"
@@ -172,21 +183,32 @@ def _revision(folder):
     return "unknown"
 
 
-def _prepare(x):
+def _prepare(x, per_packet_gain):
     """Windows -> (windows, receivers * subcarriers, time) as float64, and the window shape
     (receivers, time samples, subcarriers).
 
-    The gain is removed per receiver (each has its own AGC) and every channel is centred in
-    time within its window; both use only the window itself. The channels are the subcarriers
-    of the first receiver, then those of the second, ...
+    With per_packet_gain the gain is removed per receiver (each has its own AGC; positive
+    amplitude needed); without it the values are used as given and may be negative. Every
+    channel is then centred in time within its window (not scaled). Both use only the window
+    itself. The channels are the subcarriers of the first receiver, then those of the
+    second, ...
     """
     x = _check_windows(x)
     n, n_receivers, length, n_subcarriers = x.shape
     if length < MIN_SAMPLES:
         raise ValueError(f"windows are too short: {length} time samples, at least "
                          f"{MIN_SAMPLES} are needed")
-    z = x / packet_gain(x)
-    z = z - z.mean(axis=2, keepdims=True)
+    z = x / packet_gain(x) if per_packet_gain else x
+    # Without the gain step the values are not bounded near 1, so the time mean or the
+    # deviation from it can overflow, or be too large for the 32-bit encoder; that is an
+    # error, not NaN or infinite input to the PCA and the encoder. (NaN fails the comparison.)
+    with np.errstate(over="ignore", invalid="ignore"):
+        z = z - z.mean(axis=2, keepdims=True)
+        bounded = np.all(np.abs(z) <= MAX_DEVIATION)
+    if not bounded:
+        raise ValueError(f"amplitude values are too large: their deviation from the time mean "
+                         f"must stay within {MAX_DEVIATION:g} (the encoder computes in 32-bit "
+                         "floats)")
     z = z.transpose(0, 1, 3, 2).reshape(n, n_receivers * n_subcarriers, length)
     return z, (n_receivers, length, n_subcarriers)
 
@@ -259,13 +281,14 @@ def _check_settings(s):
     if s["device"] == "cuda" and not torch.cuda.is_available():
         raise ValueError("device 'cuda' was asked for but CUDA is not available; use 'cpu'")
     s["weights"] = _check_weights_folder(s["weights"])
+    s["per_packet_gain"] = check_gain_flag(s["per_packet_gain"])
     return s
 
 
 class MantisRecognizer:
     def __init__(self, rate_hz, seed=0, *, mode="frozen", n_channels=8, weights=None,
                  learning_rate=2e-4, weight_decay=0.05, batch_size=16, max_epochs=30, patience=5,
-                 device="cpu", num_threads=1):
+                 device="cpu", num_threads=1, per_packet_gain=False):
         self.rate_hz = check_rate(rate_hz)
         if (isinstance(seed, bool) or not isinstance(seed, (int, np.integer))
                 or not 0 <= seed <= MAX_SEED):
@@ -275,7 +298,7 @@ class MantisRecognizer:
             "mode": mode, "n_channels": n_channels, "weights": weights,
             "learning_rate": learning_rate, "weight_decay": weight_decay,
             "batch_size": batch_size, "max_epochs": max_epochs, "patience": patience,
-            "device": device, "num_threads": num_threads,
+            "device": device, "num_threads": num_threads, "per_packet_gain": per_packet_gain,
         })
         self.encoder_ = None
 
@@ -291,9 +314,10 @@ class MantisRecognizer:
     def fit(self, x_train, y_train, x_val, y_val):
         """Fit on the training windows; the validation windows only choose C (frozen) or the
         epoch to keep (finetune)."""
-        z_train, shape = _prepare(x_train)
+        gain = self.settings["per_packet_gain"]
+        z_train, shape = _prepare(x_train, gain)
         y_train = _check_labels(y_train, z_train.shape[0])
-        z_val, val_shape = _prepare(x_val)
+        z_val, val_shape = _prepare(x_val, gain)
         y_val = _check_labels(y_val, z_val.shape[0])
         _check_same_shape(shape, val_shape, "training windows have")
         for name, y in (("training", y_train), ("validation", y_val)):
@@ -414,7 +438,7 @@ class MantisRecognizer:
     def _logits(self, x):
         if self.encoder_ is None:
             raise RuntimeError("call fit before predict")
-        z, shape = _prepare(x)
+        z, shape = _prepare(x, self.settings["per_packet_gain"])
         expected = (self.n_receivers_, self.n_time_samples_, self.n_subcarriers_)
         _check_same_shape(expected, shape, "the model was trained on")
         with _threads(self.settings["num_threads"]):
@@ -567,6 +591,9 @@ def _part(state, prefix):
 SETTING_NAMES = tuple(name for name, p in inspect.signature(MantisRecognizer).parameters.items()
                       if p.kind is p.KEYWORD_ONLY)
 _NUMBER = (int, float)
+# Runs saved before the per-packet gain switch have no such setting; they always divided by
+# the packet gain, so they load with it.
+LEGACY_SETTINGS = {"per_packet_gain": True}
 RECORD_TYPES = {"model": str, "rate_hz": _NUMBER, "seed": int, "n_receivers": int,
                 "n_subcarriers": int, "n_time_samples": int, "class_labels": list,
                 "settings": dict, "val_macro_f1": _NUMBER}
@@ -602,6 +629,7 @@ def _read_record(path):
     for key in ("n_receivers", "n_subcarriers", "n_time_samples"):
         if record[key] < 1:
             raise ValueError(f"{record_path}: {key!r} must be positive, got {record[key]}")
+    record["settings"] = {**LEGACY_SETTINGS, **record["settings"]}
     missing = sorted(set(SETTING_NAMES) - set(record["settings"]))
     unknown = sorted(set(record["settings"]) - set(SETTING_NAMES))
     if missing or unknown:
