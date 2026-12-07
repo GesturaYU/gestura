@@ -21,6 +21,7 @@ class FlowConfig:
     rest_s: float = 2.0             # pause after a trial, before the next class is shown
     warmup_records: int = 100       # records after a header before the gain is fixed (GES-67)
     warmup_timeout_s: float = 30.0
+    max_record_age_s: float = 1.0   # a start beep needs a record this recent from every receiver
     signal_check_s: float = 10.0
     min_packet_rate_hz: float = 80.0  # NFR-09
     max_loss_percent: float = 5.0     # NFR-09: loss must be below this value
@@ -86,6 +87,39 @@ def is_warmed_up(source, cfg, log):
                for rid in source.receiver_ids)
 
 
+def _last_record_ns(log, receiver_id):
+    for e in reversed(log):
+        if e.receiver_id == receiver_id and e.kind == "record":
+            return e.host_monotonic_ns
+    return None
+
+
+def silent_receivers(source, clock, cfg, log):
+    """Receivers without a record in the last `max_record_age_s` (disconnected, or reader stopped)."""
+    now = clock.monotonic_ns()
+    limit = int(cfg.max_record_age_s * 1e9)
+    out = []
+    for rid in source.receiver_ids:
+        last = _last_record_ns(log, rid)
+        if last is None or now - last > limit:
+            out.append(rid)
+    return out
+
+
+def wait_for_records(source, clock, cfg, log, poll_s=0.1):
+    """Wait until every receiver delivers records again; stop the session after the timeout."""
+    deadline = clock.monotonic_ns() + int(cfg.warmup_timeout_s * 1e9)
+    while True:
+        _poll_into(source, log)
+        silent = silent_receivers(source, clock, cfg, log)
+        if not silent:
+            return
+        if clock.monotonic_ns() >= deadline:
+            raise FlowError(f"No packets from {', '.join(silent)} for {cfg.warmup_timeout_s:g} s. "
+                            "Check the receiver cable and the sender; the trials so far are kept.")
+        clock.sleep(poll_s)
+
+
 def wait_for_warmup(source, clock, cfg, log, poll_s=0.1):
     """Wait until every receiver has sent `warmup_records` records since its last restart.
 
@@ -146,12 +180,19 @@ def run_trials(plan, session_id, source, clock, ui, beep, cfg, log, on_trial=Non
     Right before each start beep the gain warm-up is checked again: a receiver that restarted or
     reconnected during the session (it boots again when its USB cable is plugged back) first
     sends `warmup_records` records, so no cue window holds packets from before its gain is fixed.
+    Before that, every receiver must have sent a record in the last `max_record_age_s`: a
+    disconnected receiver, or a reader thread that stopped, holds the next trial and, after
+    `warmup_timeout_s`, stops the session instead of recording trials without packets.
     """
     done = []
     for i, planned in enumerate(plan, start=1):
         ui.show_next(i, len(plan), planned.class_label)
         clock.sleep(cfg.lead_in_s)
         _poll_into(source, log)
+        silent = silent_receivers(source, clock, cfg, log)
+        if silent:
+            ui.show(f"  No packets from {', '.join(silent)}: waiting for them, the start beep follows ...")
+            wait_for_records(source, clock, cfg, log)
         if not is_warmed_up(source, cfg, log):
             ui.show("  A receiver restarted: waiting for its gain warm-up, the start beep follows ...")
             wait_for_warmup(source, clock, cfg, log)

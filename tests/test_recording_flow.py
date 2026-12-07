@@ -168,3 +168,44 @@ def test_alignment_check_reports_a_gap_in_packets():
     from gestura.app.collection.session_files import TrialRecord
     late = TrialRecord("S1", 1, "push", "", "", 9_000_000_000, 12_000_000_000)
     assert check_alignment([late], log, ["rx1"], 90.0) != []
+    marked = TrialRecord("S1", 1, "push", "", "", 9_000_000_000, 12_000_000_000, True, "other")
+    assert check_alignment([marked], log, ["rx1"], 90.0) == []  # a failed trial is not used
+
+
+class GapSource(SyntheticSource):
+    """Records stop between `gap_from_ns` and `gap_to_ns` (None: never come back, reader stopped)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.gap_from_ns = self.gap_to_ns = None
+
+    def poll(self):
+        def kept(e):
+            return not (e.kind == "record" and self.gap_from_ns is not None
+                        and e.host_monotonic_ns >= self.gap_from_ns
+                        and (self.gap_to_ns is None or e.host_monotonic_ns < self.gap_to_ns))
+        return [e for e in super().poll() if kept(e)]
+
+
+def _trials_with_gap(gap_from_s, gap_s):
+    clock = FakeClock()
+    source = GapSource(["rx1"], clock)
+    source.start()
+    log, ui = [], ShowUI()
+    wait_for_warmup(source, clock, FlowConfig(), log)
+    now = clock.monotonic_ns()
+    source.gap_from_ns = now + int(gap_from_s * 1e9)
+    source.gap_to_ns = None if gap_s is None else source.gap_from_ns + int(gap_s * 1e9)
+    plan = make_trial_plan(random.Random(5), counts={"push": 1, "slow_wave": 1, "fast_wave": 0, "no_gesture": 0})
+    return run_trials(plan, "S1", source, clock, ui, lambda f, ms: None, FlowConfig(), log), ui, source
+
+
+def test_the_start_beep_waits_while_a_receiver_sends_nothing():
+    trials, ui, source = _trials_with_gap(4.0, 6.0)  # during trial 1, until 3 s into the next lead-in
+    assert trials[1].cue_start_monotonic_ns >= source.gap_to_ns
+    assert any("No packets from rx1" in text for text in ui.shown)
+
+
+def test_a_reader_that_stops_ends_the_session_instead_of_running_empty_trials():
+    with pytest.raises(FlowError, match="No packets from rx1"):
+        _trials_with_gap(4.0, None)

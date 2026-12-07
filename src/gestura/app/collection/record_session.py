@@ -16,6 +16,7 @@ Add --auto to a dry run to answer every prompt automatically and skip the waitin
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -86,7 +87,19 @@ def load_setup(path):
         missing = [k for k in keys if not r.get(k)]
         if missing:
             raise ValueError(f"{path}: receiver {r.get('receiver_id', '?')} lacks {', '.join(missing)}")
-    sender = {**data["sender"], **board}
+    placement = data["placement"]
+    missing = [k for k in ("description", "sender_height_m") if placement.get(k) in (None, "")]
+    if missing:
+        raise ValueError(f"{path}: placement lacks {', '.join(missing)}")
+    for r in receivers:
+        entry = (placement.get("receivers") or {}).get(r["receiver_id"])
+        if entry is None:
+            raise ValueError(f"{path}: placement.receivers has no entry for {r['receiver_id']}")
+        missing = [k for k in ("distance_from_sender_m", "height_m", "antenna_orientation")
+                   if entry.get(k) in (None, "")]
+        if missing:
+            raise ValueError(f"{path}: placement of {r['receiver_id']} lacks {', '.join(missing)}")
+    sender ={**data["sender"], **board}
     setup = {
         "sender": {k: sender.get(k) for k in ("board_id", "firmware_commit", "channel",
                                               "bandwidth_mhz", "configured_packet_rate_hz")},
@@ -132,7 +145,11 @@ def record(args, clock, ui, beep, cfg, plan=None, setup=None, make_source=None, 
     write_session_json(json_path, session)
 
     log, trials = [], []
-    source.start()
+    try:
+        source.start()  # opens the ports; a busy port (e.g. an open serial monitor) fails here
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)  # nothing was recorded: leave no half session
+        raise
     try:
         if hasattr(source, "receivers_info"):
             ports = source.receivers_info()

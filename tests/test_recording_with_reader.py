@@ -84,7 +84,7 @@ def _args(out):
                               other_people=1, recorder_in_room=True, out=str(out))
 
 
-def _record(tmp_path, port=None, ports=None, plan_counts=None):
+def _record(tmp_path, port=None, ports=None, plan_counts=None, opener=None):
     setup, specs, link = load_setup(_setup(tmp_path))
     ports = {SERIAL: ["COM9"]} if ports is None else ports
     port = port or FeedPort()
@@ -92,7 +92,7 @@ def _record(tmp_path, port=None, ports=None, plan_counts=None):
 
     def make_source(folder):
         return ReaderSource(folder, specs, link, notify=notices.append,
-                            resolver=lambda: ports, opener=lambda device: port)
+                            resolver=lambda: ports, opener=opener or (lambda device: port))
 
     plan = make_trial_plan(random.Random(3), counts=plan_counts or
                            {"push": 1, "slow_wave": 1, "fast_wave": 1, "no_gesture": 1})
@@ -147,6 +147,29 @@ def test_a_missing_receiver_stops_before_the_session_folder_is_created(tmp_path)
     with pytest.raises(SessionStartError, match="receiver not connected"):
         _record(tmp_path, ports={})
     assert not (tmp_path / "dataset").exists()
+
+
+def test_a_busy_port_leaves_no_session_folder(tmp_path):
+    def busy(device):  # e.g. a serial monitor still has the port open
+        raise OSError(f"could not open port {device}: access denied")
+
+    with pytest.raises(SessionStartError, match="cannot open COM9"):
+        _record(tmp_path, opener=busy)
+    sessions = tmp_path / "dataset" / "sessions"
+    assert not sessions.exists() or list(sessions.iterdir()) == []
+
+
+def test_a_placement_typo_stops_before_the_session(tmp_path):
+    path = _setup(tmp_path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["placement"]["receivers"] = {"rx_1": data["placement"]["receivers"]["rx1"]}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="no entry for rx1"):
+        load_setup(path)
+    data["placement"]["receivers"] = {"rx1": {"distance_from_sender_m": 1.0, "height_m": 0.75}}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="antenna_orientation"):
+        load_setup(path)
 
 
 def test_reader_events_are_shown_to_the_recorder(tmp_path):
