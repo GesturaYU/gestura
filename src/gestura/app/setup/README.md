@@ -1,0 +1,65 @@
+# Setup application prototype (GES-93)
+
+A clickable prototype of the setup application for the core flows of the three happy paths
+(SoW, Happy Paths section): Murat sets up a classroom and changes slides, Elif opens her ready
+living room and controls music, Zeynep follows a recipe in the Document mode. It is written in
+PySide6, the technology the README gives for the setup application, so the screens and rules can
+grow into the real application instead of being drawn twice.
+Trace: D3, D9; F2.2 to F2.5; UC1 to UC9; FR-07 to FR-17 (and FR-29).
+
+## Run
+
+PySide6 is needed (`PySide6-Essentials`, about 80 MB; Windows, macOS and Linux). From the
+repository root:
+
+```
+pip install PySide6-Essentials==6.12.1
+python -m gestura.app.setup
+```
+
+With `src` on the Python path (`PYTHONPATH=src` on macOS and Linux, `set PYTHONPATH=src` on
+Windows). The saved rooms are kept in the user's application data folder (`rooms.json`), not in
+the repository; `--rooms <file>.json` uses another file, for example for a demonstration.
+
+## Screens and the happy-path steps they serve
+
+Each screen shows its steps at the bottom.
+
+| Screen | What it shows | Happy-path steps | Requirements |
+|---|---|---|---|
+| Rooms | The saved rooms, each "Ready" with its mode and gesture set; "Set up new room" and "Open". | HP-M1, HP-E1 | FR-07, FR-10 |
+| Set up new room | Where to place the two devices (on either side of the area where the user stands), whether each is connected, and the room name. Next saves the room. | HP-M1, HP-M2 | FR-08, FR-09 |
+| Mode and gestures | The mode (Presentation, Document, Media) and the gesture of each command, starting from the default mapping. A gesture already used by another command of the mode is refused, with a "Swap" button. Start begins listening. | HP-M3, HP-E1, HP-Z1, HP-Z2 | FR-10 to FR-15 |
+| Listening (room name) | The "Listening" indicator, what the commands control (slide, recipe step or track), the last recognized gesture and its command, "Pause listening" / "Start listening". | HP-M3 to HP-M6, HP-E2 to HP-E5, HP-Z2 to HP-Z4 | FR-15 to FR-17, FR-29 |
+
+Default mapping (SoW, Happy Paths): Presentation push = Next slide, slow wave = Previous slide;
+Document push = Next step, slow wave = Previous step; Media push = Next track, slow wave =
+Previous track, fast wave = Play / pause. A gesture without a command in the mode (fast wave in
+Presentation and Document) sends nothing (FR-29); the mode screen says so.
+
+**Swap.** In the Media mode all three gestures have a command, so with FR-14 alone no gesture
+could be changed there (FR-13). A change to a used gesture is therefore offered as a swap: the
+two commands exchange their gestures, and no gesture triggers two commands.
+
+## What is simulated
+
+| Part | In the prototype | Later |
+|---|---|---|
+| Device connection | "Prototype: connect" buttons | The host reader's receiver check (GES-69) |
+| Recognizer | "Prototype: simulate" buttons for push, slow wave and fast wave | The real-time service (runtime/) with a trained model |
+| Controlled application | A text: slide number, recipe step or track | Key presses to the active application (pynput, FR-28) |
+
+The rules (rooms, modes, mapping, pause, gesture without a command) are in `model.py`, which has
+no Qt code; the real application keeps them and replaces only the simulated parts.
+The later-stage steps (calibration, personal gestures: HP-M2a to HP-M2c, HP-E1a to HP-E1d,
+HP-Z0a, HP-Z0b) are not part of this prototype.
+
+## Files
+
+- `model.py`: rooms and their JSON file, modes, default mapping, mapping changes (FR-13,
+  FR-14), listening (FR-15 to FR-17, FR-29), and the simulated devices and target.
+- `window.py`: the four screens.
+- `__main__.py`: `python -m gestura.app.setup`.
+- Tests: `tests/app_setup/test_setup_model.py` (rules, without Qt) and
+  `tests/app_setup/test_setup_window.py` (the three happy paths through the screens; Qt runs
+  offscreen, skipped where PySide6 is not installed).
