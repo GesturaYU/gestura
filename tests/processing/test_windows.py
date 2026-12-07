@@ -105,6 +105,35 @@ def test_normalizer_round_trips_through_json(tmp_path, session_dir):
     assert json.loads(path.read_text())["training_sessions"] == list(norm.training_sessions)
 
 
+def test_per_packet_gain_removes_a_level_shared_by_all_subcarriers(tmp_path):
+    folder = make_synthetic_session(tmp_path, counts=COUNTS, gain_jitter=0.09)
+    plain = load_windows(folder)
+    flat = load_windows(folder, WindowConfig(per_packet_gain=True))
+    assert flat.config.per_packet_gain and not plain.config.per_packet_gain
+    still = plain.class_label == "no_gesture"
+    assert flat.X[still].std(axis=2).mean() < 0.5 * plain.X[still].std(axis=2).mean()
+    motion = flat.X.std(axis=2).mean(axis=(1, 2))  # the gesture is still there
+    assert motion[still].max() * 3 < motion[~still].min()
+    assert flat.X.min() > 0  # positive amplitude for a threshold recognizer
+
+
+def test_push_is_one_short_movement(session_dir):
+    w = load_windows(session_dir)
+    push = w.X[w.class_label == "push"][0, 0]           # (150, 52)
+    moving = np.abs(push - 1).mean(axis=1) > 0.05
+    assert moving[int(0.6 * 50):int(1.2 * 50)].mean() > 0.5
+    assert moving[int(1.5 * 50):].mean() < 0.1         # still after the bump
+
+
+def test_statistics_refuse_windows_made_with_other_settings(tmp_path, session_dir):
+    norm = Normalizer.fit(load_windows(session_dir), [load_session(session_dir).session_id])
+    with pytest.raises(ValueError, match="per_packet_gain=True"):
+        norm.transform(load_windows(session_dir, WindowConfig(per_packet_gain=True)))
+    path = tmp_path / "norm.json"
+    norm.save(path)
+    assert Normalizer.load(path).window_config == WindowConfig()
+
+
 def test_amplitude_takes_the_used_lltf_subcarriers_in_order():
     data = [0] * 256
     data[2 * 1 + 1] = 3     # subcarrier +1, real part

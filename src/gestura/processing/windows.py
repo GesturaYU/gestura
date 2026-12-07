@@ -13,9 +13,15 @@ For each trial of a session:
 3. The amplitude of the 52 used LLTF subcarriers (-26..-1, 1..26) is resampled on the id axis
    to a fixed rate (default 50 Hz, so a 3 s cue window gives 150 steps). Missing ids are filled
    by linear interpolation.
-4. Each subcarrier is divided by its mean over the window (`relative`), which removes the fixed
+4. Optional (`per_packet_gain`): each packet is divided by its mean over the subcarriers, which
+   removes the level that changes from packet to packet for all subcarriers together. This is
+   done on the records, before step 3.
+5. Each subcarrier is divided by its mean over the window (`relative`), which removes the fixed
    gain of the room and the board distance. The z-score with training statistics is a separate
    step (normalize.py).
+
+Steps 4 and 5 keep the amplitude positive (around 1). Which form each recognizer takes is in
+README.md, "Which form each recognizer takes".
 
 Windows that cannot be trusted are left out and reported with a reason (`SKIP_REASONS`).
 """
@@ -53,6 +59,7 @@ class WindowConfig:
     length_s: Optional[float] = None       # None: one window per trial, the whole cue window
     step_s: Optional[float] = None         # with length_s: start-to-start distance (sliding)
     max_missing_fraction: float = 0.2
+    per_packet_gain: bool = False          # divide each packet by its mean over the subcarriers
     relative: bool = True                  # divide each subcarrier by its mean in the window
 
     def steps(self, duration_s):
@@ -91,6 +98,7 @@ class Windows:
     rate_hz: float
     subcarriers: tuple = SUBCARRIERS
     skipped: list = field(default_factory=list)  # {"session_id", "trial_id", "reason"}
+    config: Optional[WindowConfig] = None        # the settings the windows were made with
 
     def __len__(self):
         return len(self.X)
@@ -100,7 +108,7 @@ class Windows:
         mask = np.asarray(mask, dtype=bool)
         return Windows(self.X[mask], self.session_id[mask], self.trial_id[mask],
                        self.class_label[mask], self.start_ns[mask], self.receiver_ids,
-                       self.rate_hz, self.subcarriers, list(self.skipped))
+                       self.rate_hz, self.subcarriers, list(self.skipped), self.config)
 
     def of_sessions(self, session_ids):
         return self.select(np.isin(self.session_id, list(session_ids)))
@@ -113,15 +121,16 @@ class Windows:
         first = parts[0]
         for p in parts[1:]:
             if p.receiver_ids != first.receiver_ids or p.rate_hz != first.rate_hz \
-                    or p.X.shape[2:] != first.X.shape[2:]:
-                raise ValueError("windows with different receivers, rate or shape cannot be joined")
+                    or p.X.shape[2:] != first.X.shape[2:] or p.config != first.config:
+                raise ValueError("windows with different receivers, rate, shape or settings "
+                                 "cannot be joined")
         return Windows(np.concatenate([p.X for p in parts]),
                        np.concatenate([p.session_id for p in parts]),
                        np.concatenate([p.trial_id for p in parts]),
                        np.concatenate([p.class_label for p in parts]),
                        np.concatenate([p.start_ns for p in parts]),
                        first.receiver_ids, first.rate_hz, first.subcarriers,
-                       [s for p in parts for s in p.skipped])
+                       [s for p in parts for s in p.skipped], first.config)
 
 
 # -- loading --------------------------------------------------------------------------------
@@ -219,6 +228,8 @@ def _window(stream, start_ns, end_ns, cfg):
         return None, "sender_restart"
     ids, first = np.unique(ids, return_index=True)  # a duplicate id keeps its first record
     host_ns, amp = host_ns[first], amp[first]
+    if cfg.per_packet_gain:
+        amp = amp / np.maximum(amp.mean(axis=1, keepdims=True), 1e-6)
 
     duration_s = (end_ns - start_ns) / 1e9
     expected = stream.id_rate_hz * duration_s
@@ -267,7 +278,7 @@ def make_windows(session, cfg=WindowConfig()):
     X = np.stack(xs).astype(np.float32) if xs else np.zeros(shape, dtype=np.float32)
     return Windows(X, np.array(sids, dtype=object), np.array(tids, dtype=np.int64),
                    np.array(labels, dtype=object), np.array(starts, dtype=np.int64), rids,
-                   cfg.rate_hz, SUBCARRIERS, skipped)
+                   cfg.rate_hz, SUBCARRIERS, skipped, cfg)
 
 
 def _cue_duration_s(session):

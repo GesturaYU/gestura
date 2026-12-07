@@ -34,8 +34,21 @@ reshapes R x S itself.
 | Missing ids | Linear interpolation on the id axis | Up to the limit below. |
 | Subcarriers | The 52 used LLTF subcarriers, fixed: -26..-1, 1..26 | Slots 0 and 27..37 are always zero (contract Section 1). A fixed list keeps the same input size in every session; selecting by the data would not. If `first_word` is 1 the first four bytes are invalid, so subcarrier +1 takes the value of +2 (never seen in the GES-80 session). HT-LTF can be tried later. |
 | Feature | Amplitude `sqrt(imag² + real²)` per subcarrier (FR-23) | |
+| Per-packet gain (optional) | `per_packet_gain=True`: each packet divided by its mean over the 52 subcarriers, before resampling. Default off. | In the GES-80 check session the level of all subcarriers together changes by a median 8.8 % from one packet to the next, also without a gesture, although the receiver gain is fixed after 100 packets. The step removes it: the variation inside a window fell from 0.101 to 0.065. It also removes a change that a gesture makes on all subcarriers together: in the same session the small difference between gesture and no-gesture windows (0.111 against 0.101) was gone (0.065 against 0.065). That session is one check, not dataset; compare both settings on the validation split of the first dataset sessions before a model keeps it. |
 | Normalization, step 1 | `relative=True`: each subcarrier divided by its mean over the window | Removes the fixed gain of the room, the distance and the board, which matters for the held-out room split. It uses only the window itself, so nothing leaks between sessions. |
 | Normalization, step 2 | `Normalizer`: z-score per receiver and subcarrier, mean and standard deviation over all time steps of the **training sessions only** | docs/evaluation-splits-v1.md, Section 3. `fit` takes the training session ids and refuses an empty list; the ids used are saved with the statistics. |
+
+## Which form each recognizer takes
+
+| Recognizer | Input | Why |
+|---|---|---|
+| Threshold reference (GES-88) | Windows from `load_windows(paths, cfg)`, **without** `Normalizer` | Positive amplitude around 1, so thresholds on the amplitude change can be read directly. |
+| From-scratch model (GES-89), pre-trained model (GES-92) | The same windows, then `Normalizer` fitted on the training sessions | Zero mean and unit variance per receiver and subcarrier, the usual input of a trained network. |
+
+All recognizers take the same `WindowConfig` (one value of `per_packet_gain` for all), so that
+they are compared on the same input. Each window set keeps its settings in `Windows.config`;
+`Normalizer` saves them with the statistics and refuses windows made with other settings, so
+the real-time service cannot use a different setting by mistake.
 
 ## Windows left out
 
@@ -66,14 +79,26 @@ are participant data.
 
 `gestura.processing.synthetic.make_synthetic_session(folder, ...)` writes a small session in
 the contract layout that passes the session validator. During a gesture the amplitude is
-modulated per class (push 1 Hz, slow wave 1.5 Hz, fast wave 3 Hz, no gesture none). Options
-add failed trials, packet loss and a receiver reconnect. Test data only.
+modulated per class: push is one short movement (a 0.8 s bump), slow wave 1.5 Hz and fast wave
+3 Hz over the window, no gesture none; each subcarrier has its own phase. Options add failed
+trials, packet loss, a receiver reconnect and a per-packet level change (`gain_jitter`).
+
+Use it to run code end to end, not to measure a recognizer: the classes are far easier to tell
+apart than real gestures, so an accuracy on synthetic sessions says nothing about the system.
+Test data only.
+
+The synthetic writer uses the collection tool's session writer (`app.collection.session_files`),
+so its files follow the contract exactly. It is a test helper: `windows.py` and `normalize.py`
+import nothing from `app`. Moving the session file writer from `app` into `dataset` would remove
+this dependency for `dataset/validate.py` as well; that is a separate change, after the open
+collection pull requests are merged.
 
 ## Checked
 
 - `tests/processing/test_windows.py`: window count, labels and shape; windows hold their own
-  trial's signal; left-out windows; sliding windows; normalization from training sessions only;
-  the fixed subcarrier list.
+  trial's signal; left-out windows; sliding windows; per-packet gain; push as one short movement;
+  normalization from training sessions only, and refused for windows with other settings; the
+  fixed subcarrier list.
 - GES-80 hardware session (Windows, one receiver, kept outside the repository): 50 trials gave 50
   windows of (1, 150, 52), none left out. In the fault-test session the failed trial was left
   out. The resampled id axis stayed inside each window's ids except for at most 2 of 150 steps at
