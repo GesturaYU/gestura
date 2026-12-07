@@ -10,7 +10,7 @@ Create a virtual environment in the repository folder and install the packages y
 
 | Work | Command |
 |---|---|
-| Recording, dataset, evaluation and tests | `python -m pip install -r requirements.txt` |
+| Recording, dataset, evaluation, tests and the setup application prototype | `python -m pip install -r requirements.txt` |
 | Model training (from-scratch model, Mantis) | `python -m pip install -r requirements-models.txt` |
 
 `requirements-models.txt` includes `requirements.txt` and adds `torch` and `mantis-tsfm`. The recording computers do not need it.
