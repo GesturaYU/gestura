@@ -1,6 +1,6 @@
 """Per-receiver packet rate and sequence-based loss (GES-70).
 
-Implements the packet-metric rules of docs/csi-session-contract-v1.md (contract 1.0.0), Section 2
+Implements the packet-metric rules of docs/csi-session-contract-v1.md (contract 1.1.0), Section 2
 "Packet metrics" and the `packet_metrics` key of Section 3. Input is the host reader's output
 (GES-69): accepted records and `events.ndjson` entries, both carrying `host_monotonic_ns`.
 

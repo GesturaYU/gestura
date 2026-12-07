@@ -2,8 +2,8 @@
 
 Dry run without boards (test data, written under data/dry_runs/, ignored by git):
 
-    python -m gestura.app.collection.record_session --dry-run --participant P1 --room R1 \
-        --room-type campus --other-people 1 --recorder-in-room
+    python -m gestura.app.collection.record_session --dry-run --participant P1 --recorder P2 \
+        --room R1 --room-type campus --other-people 1 --recorder-in-room
 
 Add --auto to answer every prompt automatically and skip the waiting (a fast check of the
 files). Recording from real receivers needs the host reader (GES-69) and is added once it is
@@ -52,7 +52,7 @@ def record(args, clock, ui, beep, cfg, plan=None):
     """Run one session and return (session folder, session dict, trials, packet events)."""
     session = new_session(clock.utc_now(), args.participant, args.room, args.room_type,
                           args.room_role, SYNTHETIC_SETUP, args.other_people,
-                          args.recorder_in_room, f"dry-run {tool_version()}")
+                          args.recorder_in_room, args.recorder, f"dry-run {tool_version()}")
     folder = session_dir(args.out, session)
     os.makedirs(folder, exist_ok=False)
     json_path = os.path.join(folder, "session.json")
@@ -87,6 +87,8 @@ def main(argv=None):
     p.add_argument("--dry-run", action="store_true", help="use synthetic receivers (test data)")
     p.add_argument("--auto", action="store_true", help="no prompts, no waiting (dry run only)")
     p.add_argument("--participant", required=True, help="P1-P5")
+    p.add_argument("--recorder", required=True,
+                   help="P1-P5 of the member who runs the recording (the participant's own code if they record themselves)")
     p.add_argument("--room", required=True, help="R1, R2, ... from the private room list")
     p.add_argument("--room-type", required=True, choices=["residential", "campus"])
     p.add_argument("--room-role", default="dataset", choices=["dataset", "final_demo"])

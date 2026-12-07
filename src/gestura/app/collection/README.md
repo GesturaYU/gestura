@@ -28,13 +28,13 @@ Windows (PowerShell):
 
 ```
 $env:PYTHONPATH = "src"
-.venv\Scripts\python.exe -m gestura.app.collection.record_session --dry-run --participant P1 --room R1 --room-type campus --other-people 1 --recorder-in-room
+.venv\Scripts\python.exe -m gestura.app.collection.record_session --dry-run --participant P1 --recorder P2 --room R1 --room-type campus --other-people 1 --recorder-in-room
 ```
 
 macOS:
 
 ```
-PYTHONPATH=src .venv/bin/python -m gestura.app.collection.record_session --dry-run --participant P1 --room R1 --room-type campus --other-people 1 --recorder-in-room
+PYTHONPATH=src .venv/bin/python -m gestura.app.collection.record_session --dry-run --participant P1 --recorder P2 --room R1 --room-type campus --other-people 1 --recorder-in-room
 ```
 
 This runs in real time with beeps and prompts (about 6 minutes). Add `--auto` for a run of a few

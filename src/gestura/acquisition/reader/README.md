@@ -1,7 +1,7 @@
 # Host reader for one or two CSI receivers (GES-69)
 
 Reads `CSI_DATA` lines from one or two ESP32-S3 receivers over USB serial, validates them against
-[`docs/csi-session-contract-v1.md`](../../../../docs/csi-session-contract-v1.md) (contract 1.0.0)
+[`docs/csi-session-contract-v1.md`](../../../../docs/csi-session-contract-v1.md) (contract 1.1.0)
 and writes them into a session directory without mixing the streams.
 
 Out of scope here: packet rate and loss summaries (GES-70), the scripted recording flow and
