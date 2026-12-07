@@ -281,7 +281,9 @@ class ModeScreen(Screen):
             combo.setCurrentIndex(GESTURES.index(old))
             combo.blockSignals(False)
             self.error.setText(str(e))
-            if other is not None:
+            if other is not None:  # the list went back to the old gesture: say what Swap does
+                self.error.setText(f"{GESTURE_NAMES[gesture]} already triggers {other}, so nothing "
+                                   "changed. Press Swap to exchange their gestures.")
                 self.pending = (command, gesture)
                 self.swap.setText(f"Swap: {other} gets {GESTURE_NAMES[old]}")
                 self.swap.show()
