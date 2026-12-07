@@ -10,11 +10,14 @@ the window shape is then fixed for the trained model.
 
 Input to the network, computed per window without learned statistics, so nothing
 from the validation or test windows can leak into it:
-  - each packet of each receiver is divided by its mean amplitude over that receiver's
-    subcarriers, which removes the gain that each receiver applies to a whole packet
-    (every ESP32 has its own AGC);
+  - optionally (per_packet_gain=True), each packet of each receiver is divided by its mean
+    amplitude over that receiver's subcarriers, which removes the gain that each receiver
+    applies to a whole packet (every ESP32 has its own AGC). This is off by default because
+    the shared WindowConfig (GES-87) owns this step; doing it here as well would apply it
+    twice, and it would fail on windows that its Normalizer has z-scored (negative values);
   - each subcarrier of each receiver is then centred and scaled to unit standard
-    deviation in time;
+    deviation in time. This removes any per-channel a * x + b (a > 0), so without the gain
+    step the model gives the same answer on raw windows and on Normalizer output;
   - the receivers' subcarriers are the input channels of the network (receivers x
     subcarriers) and time is the sequence axis.
 
@@ -48,8 +51,8 @@ import numpy as np
 import torch
 from torch import nn
 
-from gestura.models.threshold import (CLASS_LABELS, _check_labels, _check_windows, check_rate,
-                                      macro_f1, packet_gain)
+from gestura.models.threshold import (CLASS_LABELS, _check_labels, _check_windows,
+                                      check_gain_flag, check_rate, macro_f1, packet_gain)
 
 DEVICES = ("cpu", "cuda")
 MIN_SAMPLES = 2  # a window needs at least two time samples to have a fluctuation
@@ -62,22 +65,31 @@ WEIGHTS_FILE = "model.pt"
 RECORD_FILE = "run.json"
 
 
-def _prepare(x):
+def _prepare(x, per_packet_gain):
     """Windows -> network input (windows, receivers * subcarriers, time) and the window
     shape (receivers, time samples, subcarriers).
 
     Windows are (windows, receivers, time, subcarriers), or (windows, time, subcarriers)
-    for one receiver. The gain is removed per receiver (each has its own AGC); the input
-    channels are the subcarriers of the first receiver, then those of the second, ...
+    for one receiver. With per_packet_gain the gain is removed per receiver (each has its
+    own AGC; positive amplitude needed); without it the values are used as given and may be
+    negative. The input channels are the subcarriers of the first receiver, then those of
+    the second, ...
     """
     x = _check_windows(x)
     n, n_receivers, length, n_subcarriers = x.shape
     if length < MIN_SAMPLES:
         raise ValueError(f"windows are too short: {length} time samples, at least "
                          f"{MIN_SAMPLES} are needed")
-    z = x / packet_gain(x)
-    z = z - z.mean(axis=2, keepdims=True)
-    z = z / np.maximum(z.std(axis=2, keepdims=True), STD_FLOOR)
+    z = x / packet_gain(x) if per_packet_gain else x
+    # Without the gain step the values are not bounded near 1, so the time mean, the
+    # deviation from it and the variance can overflow; that is an error, not NaN or infinite
+    # network input (or a channel that silently becomes zero).
+    with np.errstate(over="ignore", invalid="ignore"):
+        z = z - z.mean(axis=2, keepdims=True)
+        std = z.std(axis=2, keepdims=True)
+    if not (np.all(np.isfinite(z)) and np.all(np.isfinite(std))):
+        raise ValueError("amplitude values are too large to take their variance over time")
+    z = z / np.maximum(std, STD_FLOOR)
     z = z.transpose(0, 1, 3, 2).reshape(n, n_receivers * n_subcarriers, length)
     tensor = torch.from_numpy(np.ascontiguousarray(z, dtype=np.float32))
     return tensor, (n_receivers, length, n_subcarriers)
@@ -239,6 +251,7 @@ def _check_settings(s):
     for name in ("augment_shift", "augment_scale", "augment_mask"):
         if not isinstance(s[name], bool):
             raise ValueError(f"{name} must be True or False, got {s[name]!r}")
+    s["per_packet_gain"] = check_gain_flag(s["per_packet_gain"])
     if s["device"] not in DEVICES:
         raise ValueError(f"device must be one of {DEVICES}, got {s['device']!r}")
     if s["device"] == "cuda" and not torch.cuda.is_available():
@@ -250,7 +263,7 @@ class CnnRecognizer:
     def __init__(self, rate_hz, seed=0, *, channels=64, n_blocks=4, kernel_size=7, dropout=0.4,
                  learning_rate=1e-3, weight_decay=1e-2, batch_size=32, max_epochs=60, patience=10,
                  augment_shift=True, augment_scale=True, augment_mask=True, device="cpu",
-                 num_threads=1):
+                 num_threads=1, per_packet_gain=False):
         self.rate_hz = check_rate(rate_hz)
         if (isinstance(seed, bool) or not isinstance(seed, (int, np.integer))
                 or not 0 <= seed <= MAX_SEED):
@@ -262,6 +275,7 @@ class CnnRecognizer:
             "batch_size": batch_size, "max_epochs": max_epochs, "patience": patience,
             "augment_shift": augment_shift, "augment_scale": augment_scale,
             "augment_mask": augment_mask, "device": device, "num_threads": num_threads,
+            "per_packet_gain": per_packet_gain,
         })
         self.network_ = None
 
@@ -276,9 +290,10 @@ class CnnRecognizer:
 
     def fit(self, x_train, y_train, x_val, y_val):
         """Train on the training windows; the validation windows only choose the epoch to keep."""
-        x_train, shape = _prepare(x_train)
+        gain = self.settings["per_packet_gain"]
+        x_train, shape = _prepare(x_train, gain)
         y_train = _check_labels(y_train, x_train.shape[0])
-        x_val, val_shape = _prepare(x_val)
+        x_val, val_shape = _prepare(x_val, gain)
         y_val = _check_labels(y_val, x_val.shape[0])
         _check_same_shape(shape, val_shape, "training windows have")
         for name, y in (("training", y_train), ("validation", y_val)):
@@ -341,7 +356,7 @@ class CnnRecognizer:
     def _prepare_for_predict(self, x):
         if self.network_ is None:
             raise RuntimeError("call fit before predict")
-        x, shape = _prepare(x)
+        x, shape = _prepare(x, self.settings["per_packet_gain"])
         expected = (self.n_receivers_, self.n_time_samples_, self.n_subcarriers_)
         _check_same_shape(expected, shape, "the model was trained on")
         return x
@@ -449,6 +464,9 @@ class CnnRecognizer:
 SETTING_NAMES = tuple(name for name, p in inspect.signature(CnnRecognizer).parameters.items()
                       if p.kind is p.KEYWORD_ONLY)
 _NUMBER = (int, float)
+# Runs saved before the per-packet gain switch have no such setting; they always divided by
+# the packet gain, so they load with it.
+LEGACY_SETTINGS = {"per_packet_gain": True}
 RECORD_TYPES = {"model": str, "rate_hz": _NUMBER, "seed": int, "n_receivers": int,
                 "n_subcarriers": int,
                 "n_time_samples": int, "class_labels": list, "settings": dict,
@@ -479,6 +497,7 @@ def _read_record(path):
     for key in ("n_receivers", "n_subcarriers", "n_time_samples"):
         if record[key] < 1:
             raise ValueError(f"{record_path}: {key!r} must be positive, got {record[key]}")
+    record["settings"] = {**LEGACY_SETTINGS, **record["settings"]}
     missing = sorted(set(SETTING_NAMES) - set(record["settings"]))
     unknown = sorted(set(record["settings"]) - set(SETTING_NAMES))
     if missing or unknown:
