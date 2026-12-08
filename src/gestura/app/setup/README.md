@@ -9,11 +9,11 @@ Trace: D3, D9; F2.2 to F2.5; UC1 to UC9; FR-07 to FR-17 (and FR-29).
 
 ## Run
 
-PySide6 is needed (`PySide6-Essentials`, about 80 MB; Windows, macOS and Linux). From the
-repository root:
+PySide6 (`PySide6-Essentials`, about 80 MB; Windows, macOS and Linux) is in `requirements.txt`.
+From the repository root:
 
 ```
-pip install PySide6-Essentials==6.12.1
+python -m pip install -r requirements.txt
 python -m gestura.app.setup
 ```
 
