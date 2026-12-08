@@ -32,12 +32,19 @@ Steps, in this order:
 
 Two modes:
   - "frozen": the encoder is not changed. The vectors are standardised (StandardScaler) and
-    classified with a logistic regression. Its regularisation C is chosen from C_GRID by the
-    macro-F1 on the validation windows; the scaler and the regression are fitted on the
-    training windows only.
+    classified with a logistic regression. Its regularisation C is either fixed in advance
+    (the setting C) or, when C is None, chosen from C_GRID by the macro-F1 on the validation
+    windows; the scaler and the regression are fitted on the training windows only.
   - "finetune": the encoder and a linear layer on top are trained together with AdamW and
-    class weights. The validation windows choose when to stop: after every epoch their
+    class weights. With validation windows they choose when to stop: after every epoch their
     macro-F1 is measured, and the weights of the best epoch are kept (as in models.cnn).
+    Without them, training runs exactly max_epochs epochs and keeps the last weights.
+
+Validation windows are optional (see MantisRecognizer.fit). In Sprint 5 there are none: each
+evaluation fold trains on one session and tests on the other, and the split protocol does not
+allow a session to be divided. The settings are then fixed in advance; for the frozen mode
+that means a fixed C (C = 10 is the planned Sprint 5 setting), since there is nothing to
+choose C on.
 
 Weights: weights=None builds the encoder with random weights; this is only for tests and is
 recorded as "random-init" in the run record. Otherwise weights is a local folder holding the
@@ -265,9 +272,23 @@ def _new_head(mode, n_features):
     return nn.Sequential(_Standardize(n_features), linear) if mode == "frozen" else linear
 
 
+def _check_c(c):
+    """None (choose C from C_GRID on validation windows) or a positive finite number."""
+    if c is None:
+        return None
+    if (isinstance(c, bool) or not isinstance(c, (int, float, np.integer, np.floating))
+            or not np.isfinite(c) or c <= 0):
+        raise ValueError(f"C must be None or a positive finite number, got {c!r}")
+    return float(c)
+
+
 def _check_settings(s):
     if not isinstance(s["mode"], str) or s["mode"] not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {s['mode']!r}")
+    s["C"] = _check_c(s["C"])
+    if s["mode"] == "finetune" and s["C"] is not None:
+        raise ValueError(f"C is only used in the frozen mode; the finetune mode has no "
+                         f"logistic regression, got C={s['C']!r}")
     for name in ("n_channels", "batch_size", "max_epochs", "patience", "num_threads"):
         s[name] = _positive_int(name, s[name])
     for name in ("learning_rate", "weight_decay"):
@@ -288,7 +309,7 @@ def _check_settings(s):
 class MantisRecognizer:
     def __init__(self, rate_hz, seed=0, *, mode="frozen", n_channels=8, weights=None,
                  learning_rate=2e-4, weight_decay=0.05, batch_size=16, max_epochs=30, patience=5,
-                 device="cpu", num_threads=1, per_packet_gain=False):
+                 device="cpu", num_threads=1, per_packet_gain=False, C=None):
         self.rate_hz = check_rate(rate_hz)
         if (isinstance(seed, bool) or not isinstance(seed, (int, np.integer))
                 or not 0 <= seed <= MAX_SEED):
@@ -299,8 +320,12 @@ class MantisRecognizer:
             "learning_rate": learning_rate, "weight_decay": weight_decay,
             "batch_size": batch_size, "max_epochs": max_epochs, "patience": patience,
             "device": device, "num_threads": num_threads, "per_packet_gain": per_packet_gain,
+            "C": C,
         })
         self.encoder_ = None
+        self.selected_on_ = None
+        self.val_macro_f1_ = None
+        self.fit_macro_f1_ = None
 
     def _build_encoder(self):
         """Mantis encoder with random weights, or with the weights of the weights folder; also
@@ -311,16 +336,54 @@ class MantisRecognizer:
             return encoder, None, None
         return encoder, _load_pretrained(encoder, folder), _revision(folder)
 
-    def fit(self, x_train, y_train, x_val, y_val):
-        """Fit on the training windows; the validation windows only choose C (frozen) or the
-        epoch to keep (finetune)."""
+    def fit(self, x_train, y_train, x_val=None, y_val=None):
+        """Fit on the training windows; validation windows, if given, only choose C (frozen,
+        when C is None) or the epoch to keep (finetune), and give the validation score.
+
+        The projection, the scaler and the classifier are fitted on the training windows only.
+
+        Without validation windows (both None):
+          - frozen: the fixed C setting is used; without one this is an error, as there is
+            nothing to choose C on. C = 10 is the planned Sprint 5 setting.
+          - finetune: training runs exactly max_epochs epochs, with no early stopping, and keeps
+            the weights of the last epoch; patience is not used.
+        This is the Sprint 5 case: each evaluation fold trains on one session and tests on the
+        other, and the split protocol does not allow a session to be divided, so there is no
+        validation data and the settings are fixed in advance. With validation windows and a
+        fixed C, that C is used (no grid search) and the validation score is still measured.
+        Giving only one of x_val and y_val is an error.
+
+        The training windows, and the validation windows if given, must hold all four classes.
+
+        After fitting:
+          selected_on_     "validation" or "training": the windows behind fit_macro_f1_;
+          fit_macro_f1_    macro-F1 of the kept model on the validation windows, or on the
+                           training windows without them (then an optimistic number, not a
+                           test result);
+          val_macro_f1_    the same number with validation windows, None without them;
+          c_, c_scores_    frozen: the C used, and the validation macro-F1 of every C tried
+                           (None without validation windows);
+          best_epoch_, epochs_trained_, history_
+                           finetune: the epoch kept and the epochs run (both max_epochs without
+                           validation), and per epoch the training loss and the validation
+                           macro-F1 (None without validation).
+        """
+        if (x_val is None) != (y_val is None):
+            raise ValueError("give both x_val and y_val, or neither of them")
+        with_val = x_val is not None
+        if not with_val and self.settings["mode"] == "frozen" and self.settings["C"] is None:
+            raise ValueError("the frozen mode without validation windows has nothing to choose "
+                             "C on; give a fixed C (C = 10 is the planned Sprint 5 setting)")
         gain = self.settings["per_packet_gain"]
         z_train, shape = _prepare(x_train, gain)
         y_train = _check_labels(y_train, z_train.shape[0])
-        z_val, val_shape = _prepare(x_val, gain)
-        y_val = _check_labels(y_val, z_val.shape[0])
-        _check_same_shape(shape, val_shape, "training windows have")
-        for name, y in (("training", y_train), ("validation", y_val)):
+        splits = [("training", y_train)]
+        if with_val:
+            z_val, val_shape = _prepare(x_val, gain)
+            y_val = _check_labels(y_val, z_val.shape[0])
+            _check_same_shape(shape, val_shape, "training windows have")
+            splits.append(("validation", y_val))
+        for name, y in splits:
             missing = _missing_classes(y)
             if missing:
                 raise ValueError(f"{name} windows have no examples of: {missing}")
@@ -337,7 +400,7 @@ class MantisRecognizer:
         staged.n_receivers_, staged.n_time_samples_, staged.n_subcarriers_ = shape
         staged.projection_ = _fit_projection(z_train, s["n_channels"])
         x_train = _resize(_project(z_train, *staged.projection_))
-        x_val = _resize(_project(z_val, *staged.projection_))
+        x_val = _resize(_project(z_val, *staged.projection_)) if with_val else None
         with _threads(s["num_threads"]), _seeded(self.seed, s["device"]) as generator:
             staged.encoder_, staged.weights_sha256_, staged.hf_revision_ = staged._build_encoder()
             staged.head_ = _new_head(s["mode"], s["n_channels"] * EMBED_DIM).to(s["device"])
@@ -345,6 +408,7 @@ class MantisRecognizer:
                 staged._fit_frozen(x_train, y_train, x_val, y_val)
             else:
                 staged._fit_finetune(x_train, y_train, x_val, y_val, generator)
+        staged.selected_on_ = "validation" if with_val else "training"
         self.__dict__ = staged.__dict__
         return self
 
@@ -362,26 +426,36 @@ class MantisRecognizer:
         from sklearn.linear_model import LogisticRegression
         from sklearn.preprocessing import StandardScaler
         e_train = self._embed(x_train).double().numpy()
-        e_val = self._embed(x_val).double().numpy()
         scaler = StandardScaler().fit(e_train)
         self.head_[0].mean.copy_(torch.from_numpy(scaler.mean_))
         self.head_[0].scale.copy_(torch.from_numpy(scaler.scale_))
         targets = np.array([CLASS_LABELS.index(label) for label in y_train])
-        e_val = torch.from_numpy(e_val).float()
+        fixed = self.settings["C"]
+        grid = C_GRID if fixed is None else (fixed,)
+        e_val = None if x_val is None else self._embed(x_val)
         best, scores = None, {}
-        for c in C_GRID:
+        for c in grid:
             classifier = LogisticRegression(C=c, class_weight="balanced", max_iter=2000)
             classifier.fit(scaler.transform(e_train), targets)
             linear = self.head_[1]
             with torch.no_grad():
                 linear.weight.copy_(torch.from_numpy(classifier.coef_))
                 linear.bias.copy_(torch.from_numpy(classifier.intercept_))
+            if e_val is None:  # only a fixed C gets here (checked in fit)
+                best = (c, None)
+                break
             scores[c] = macro_f1(y_val, self._labels(self._head_logits(e_val)))
             if best is None or scores[c] > scores[best[0]]:  # ties keep the smaller C
                 best = (c, copy.deepcopy(linear.state_dict()))
+        if e_val is None:
+            e_train = torch.from_numpy(e_train).float()
+            self.c_, self.c_scores_ = best[0], None
+            self.val_macro_f1_ = None
+            self.fit_macro_f1_ = macro_f1(y_train, self._labels(self._head_logits(e_train)))
+            return
         self.head_[1].load_state_dict(best[1])
         self.c_, self.c_scores_ = best[0], scores
-        self.val_macro_f1_ = scores[best[0]]
+        self.val_macro_f1_ = self.fit_macro_f1_ = scores[best[0]]
 
     def _fit_finetune(self, x_train, y_train, x_val, y_val, generator):
         s = self.settings
@@ -409,6 +483,9 @@ class MantisRecognizer:
                 loss.backward()
                 optimizer.step()
                 total += loss.item() * idx.numel()
+            if x_val is None:  # no early stopping: every epoch runs, the last one is kept
+                history.append({"epoch": epoch, "train_loss": total / n, "val_macro_f1": None})
+                continue
             score = macro_f1(y_val, self._labels(self._logits_resized(x_val)))
             history.append({"epoch": epoch, "train_loss": total / n, "val_macro_f1": score})
             if score > best_score:
@@ -416,12 +493,17 @@ class MantisRecognizer:
                 best_state = copy.deepcopy((self.encoder_.state_dict(), self.head_.state_dict()))
             elif epoch - best_epoch >= s["patience"]:
                 break
+        self.history_ = history
+        self.epochs_trained_ = len(history)
+        if x_val is None:
+            self.best_epoch_ = len(history)
+            self.val_macro_f1_ = None
+            self.fit_macro_f1_ = macro_f1(y_train, self._labels(self._logits_resized(x_train)))
+            return
         self.encoder_.load_state_dict(best_state[0])
         self.head_.load_state_dict(best_state[1])
-        self.history_ = history
         self.best_epoch_ = best_epoch
-        self.epochs_trained_ = len(history)
-        self.val_macro_f1_ = best_score
+        self.val_macro_f1_ = self.fit_macro_f1_ = best_score
 
     def _head_logits(self, embeddings):
         self.head_.eval()
@@ -491,7 +573,9 @@ class MantisRecognizer:
             "n_time_samples": self.n_time_samples_,
             "class_labels": list(CLASS_LABELS),
             "settings": s,
+            "selected_on": self.selected_on_,
             "val_macro_f1": self.val_macro_f1_,
+            "fit_macro_f1": self.fit_macro_f1_,
             "c": None if finetune else self.c_,
             "best_epoch": self.best_epoch_ if finetune else None,
             "epochs_trained": self.epochs_trained_ if finetune else None,
@@ -574,7 +658,9 @@ class MantisRecognizer:
                              f"{_one_line(error)}") from None
         rec.projection_ = (mean, components)
         rec.encoder_, rec.head_ = encoder.to(s["device"]), head
+        rec.selected_on_ = record["selected_on"]
         rec.val_macro_f1_ = record["val_macro_f1"]
+        rec.fit_macro_f1_ = record["fit_macro_f1"]
         rec.c_ = record["c"]
         rec.weights_sha256_ = record.get("weights_sha256")
         rec.hf_revision_ = record.get("hf_revision")
@@ -592,11 +678,13 @@ SETTING_NAMES = tuple(name for name, p in inspect.signature(MantisRecognizer).pa
                       if p.kind is p.KEYWORD_ONLY)
 _NUMBER = (int, float)
 # Runs saved before the per-packet gain switch have no such setting; they always divided by
-# the packet gain, so they load with it.
-LEGACY_SETTINGS = {"per_packet_gain": True}
+# the packet gain, so they load with it. Runs saved before the fixed C setting always chose C
+# from the grid on validation windows.
+LEGACY_SETTINGS = {"per_packet_gain": True, "C": None}
 RECORD_TYPES = {"model": str, "rate_hz": _NUMBER, "seed": int, "n_receivers": int,
                 "n_subcarriers": int, "n_time_samples": int, "class_labels": list,
-                "settings": dict, "val_macro_f1": _NUMBER}
+                "settings": dict}
+SELECTIONS = ("validation", "training")
 OPTIONAL_TYPES = {"c": _NUMBER, "best_epoch": int, "epochs_trained": int,
                   "weights_sha256": str, "hf_revision": str}
 
@@ -614,7 +702,18 @@ def _read_record(path):
         raise ValueError(f"{record_path} must hold a JSON object, got {type(record).__name__}")
     if "model" in record and record["model"] != MODEL_NAME:
         raise ValueError(f"{record_path} is a run of model {record['model']!r}, not {MODEL_NAME!r}")
-    for key, kind in RECORD_TYPES.items():
+    # Runs saved before fitting without validation was possible always had validation windows,
+    # and their only score was the validation score.
+    record.setdefault("selected_on", "validation")
+    if record["selected_on"] not in SELECTIONS:
+        raise ValueError(f"{record_path}: 'selected_on' must be one of {SELECTIONS}, "
+                         f"got {record['selected_on']!r}")
+    if record["selected_on"] == "validation":
+        record.setdefault("fit_macro_f1", record.get("val_macro_f1"))
+        scores = {"val_macro_f1": _NUMBER, "fit_macro_f1": _NUMBER}
+    else:
+        scores = {"val_macro_f1": type(None), "fit_macro_f1": _NUMBER}
+    for key, kind in {**RECORD_TYPES, **scores}.items():
         if key not in record:
             raise ValueError(f"{record_path} has no {key!r}")
         if isinstance(record[key], bool) or not isinstance(record[key], kind):
@@ -634,4 +733,8 @@ def _read_record(path):
     unknown = sorted(set(record["settings"]) - set(SETTING_NAMES))
     if missing or unknown:
         raise ValueError(f"{record_path}: settings missing {missing}, unknown {unknown}")
+    fixed = _check_c(record["settings"]["C"])
+    if fixed is not None and record.get("c") != fixed:
+        raise ValueError(f"{record_path}: 'c' is {record.get('c')!r}, but the fixed C setting "
+                         f"is {fixed!r}")
     return record

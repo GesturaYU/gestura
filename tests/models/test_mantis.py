@@ -999,3 +999,277 @@ def test_a_gain_setting_that_is_not_true_or_false_in_the_run_record_is_an_error(
     (tmp_path / mantis_module.RECORD_FILE).write_text(json.dumps(record), encoding="utf-8")
     with pytest.raises(ValueError, match="per_packet_gain"):
         MantisRecognizer.load(tmp_path)
+
+
+# Fit without validation windows (Sprint 5: one training session per fold, no validation).
+# Frozen mode then needs a fixed C; the planned Sprint 5 setting is C = 10.
+
+def _train(seed):
+    x_train, y_train, _, _ = data(seed)
+    return x_train, y_train
+
+
+@pytest.fixture(scope="module")
+def frozen_without_validation():
+    return MantisRecognizer(rate_hz=RATE_HZ, seed=12, C=10.0, **TINY).fit(*_train(112))
+
+
+@pytest.fixture(scope="module")
+def finetuned_without_validation():
+    return MantisRecognizer(rate_hz=RATE_HZ, seed=13, mode="finetune", **TINY).fit(*_train(113))
+
+
+def _embedder(rec):
+    def embed(x):
+        z = mantis_module._prepare(x, rec.settings["per_packet_gain"])[0]
+        return rec._embed(mantis_module._resize(mantis_module._project(z, *rec.projection_)))
+    return embed
+
+
+def test_c_is_chosen_from_the_grid_by_default():
+    assert MantisRecognizer(rate_hz=RATE_HZ).settings["C"] is None
+
+
+@pytest.mark.parametrize("value", [0, 0.0, -1.0, np.nan, np.inf, True, "10", [10.0]])
+def test_a_fixed_c_that_is_not_a_positive_finite_number_is_an_error(value):
+    with pytest.raises(ValueError, match="C must be"):
+        MantisRecognizer(rate_hz=RATE_HZ, C=value)
+
+
+@pytest.mark.parametrize("value", [10, 10.0, np.float64(10.0), np.int64(10)])
+def test_a_fixed_c_is_kept_as_a_float(value):
+    c = MantisRecognizer(rate_hz=RATE_HZ, C=value).settings["C"]
+    assert c == 10.0 and type(c) is float
+
+
+def test_a_fixed_c_in_the_finetune_mode_is_an_error():
+    # The finetune mode has no logistic regression; a C there would be silently ignored.
+    with pytest.raises(ValueError, match="C .*frozen"):
+        MantisRecognizer(rate_hz=RATE_HZ, mode="finetune", C=10.0)
+
+
+def test_frozen_without_validation_and_without_a_fixed_c_is_an_error(monkeypatch):
+    def never(*args, **kwargs):
+        raise AssertionError("work was done before the settings were checked")
+    monkeypatch.setattr(mantis_module, "_fit_projection", never)
+    with pytest.raises(ValueError, match="give a fixed C"):
+        MantisRecognizer(rate_hz=RATE_HZ, **TINY).fit(*_train(180))
+
+
+def test_frozen_without_validation_is_the_sklearn_scaler_and_regression_with_the_fixed_c():
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.preprocessing import StandardScaler
+    rng = np.random.default_rng(181)
+    counts = {"no_gesture": 6, "push": 2, "slow_wave": 3, "fast_wave": 2}
+    x_train, y_train = make_set(0, rng, N_SUB, counts=counts)
+    rec = MantisRecognizer(rate_hz=RATE_HZ, C=0.1, **TINY).fit(x_train, y_train)
+    assert rec.c_ == 0.1
+    embed = _embedder(rec)
+    e_train = embed(x_train).double().numpy()
+    scaler = StandardScaler().fit(e_train)
+    targets = np.array([CLASS_LABELS.index(label) for label in y_train])
+    reference = LogisticRegression(C=0.1, class_weight="balanced", max_iter=2000)
+    reference.fit(scaler.transform(e_train), targets)
+    x_test = _windows(2)
+    expected = reference.predict_proba(scaler.transform(embed(x_test).double().numpy()))
+    np.testing.assert_allclose(rec.predict_proba(x_test), expected, atol=1e-5)
+
+
+def test_without_validation_the_projection_and_scaler_come_from_the_training_windows():
+    # The same training windows with and without validation give the same projection, scaler
+    # and (with the same fixed C) the same model.
+    x_train, y_train, x_val, y_val = data(182)
+    a = MantisRecognizer(rate_hz=RATE_HZ, C=10.0, **TINY).fit(x_train, y_train)
+    b = MantisRecognizer(rate_hz=RATE_HZ, C=10.0, **TINY).fit(x_train, y_train, x_val, y_val)
+    for got, expected in zip(a.projection_, b.projection_):
+        np.testing.assert_array_equal(got, expected)
+    for key, value in b.head_.state_dict().items():
+        torch.testing.assert_close(a.head_.state_dict()[key], value, rtol=0, atol=0, msg=key)
+
+
+def test_a_fixed_c_with_validation_does_no_grid_search_and_reports_the_validation_score(
+        monkeypatch):
+    import sklearn.linear_model
+    used = []
+    original = sklearn.linear_model.LogisticRegression
+
+    def spy(*args, **kwargs):
+        used.append(kwargs.get("C"))
+        return original(*args, **kwargs)
+    monkeypatch.setattr(sklearn.linear_model, "LogisticRegression", spy)
+    x_train, y_train, x_val, y_val = data(183)
+    rec = MantisRecognizer(rate_hz=RATE_HZ, C=10.0, **TINY).fit(x_train, y_train, x_val, y_val)
+    assert used == [10.0]
+    assert rec.c_ == 10.0
+    assert rec.c_scores_ == {10.0: rec.val_macro_f1_}
+    assert rec.selected_on_ == "validation"
+    assert rec.val_macro_f1_ == rec.fit_macro_f1_
+    assert rec.val_macro_f1_ == pytest.approx(macro_f1(y_val, rec.predict(x_val)))
+
+
+def test_without_validation_the_frozen_fit_records_the_training_score(frozen_without_validation):
+    rec = frozen_without_validation
+    x_train, y_train = _train(112)
+    assert rec.selected_on_ == "training"
+    assert rec.val_macro_f1_ is None
+    assert rec.c_ == 10.0 and rec.c_scores_ is None
+    assert rec.fit_macro_f1_ == pytest.approx(macro_f1(y_train, rec.predict(x_train)))
+
+
+def test_with_validation_the_fit_records_the_validation_score(trained):
+    _, _, x_val, y_val = data(112)
+    assert trained.selected_on_ == "validation"
+    assert trained.val_macro_f1_ == trained.fit_macro_f1_
+    assert trained.fit_macro_f1_ == pytest.approx(macro_f1(y_val, trained.predict(x_val)))
+
+
+def test_with_validation_the_finetune_fit_records_the_validation_score(finetuned):
+    _, _, x_val, y_val = data(113)
+    assert finetuned.selected_on_ == "validation"
+    assert finetuned.val_macro_f1_ == finetuned.fit_macro_f1_
+    assert finetuned.fit_macro_f1_ == pytest.approx(macro_f1(y_val, finetuned.predict(x_val)))
+
+
+def test_before_fit_nothing_is_recorded():
+    rec = MantisRecognizer(rate_hz=RATE_HZ)
+    assert rec.selected_on_ is None and rec.val_macro_f1_ is None and rec.fit_macro_f1_ is None
+
+
+def test_finetune_without_validation_runs_every_epoch_and_keeps_the_last(monkeypatch):
+    # patience=1 would stop a run with validation early; without validation it is not used.
+    snapshots = []
+    step = torch.optim.AdamW.step
+
+    def spy(self, *args, **kwargs):
+        out = step(self, *args, **kwargs)
+        snapshots.append(None)
+        return out
+    monkeypatch.setattr(torch.optim.AdamW, "step", spy)
+    settings = {**TINY, "max_epochs": 3, "patience": 1, "batch_size": 16}  # one step per epoch
+    rec = MantisRecognizer(rate_hz=RATE_HZ, seed=4, mode="finetune", **settings)
+    rec.fit(*_train(184))
+    assert len(snapshots) == 3
+    assert rec.epochs_trained_ == rec.best_epoch_ == len(rec.history_) == 3
+    assert [h["epoch"] for h in rec.history_] == [1, 2, 3]
+    assert all(h["val_macro_f1"] is None for h in rec.history_)
+    assert rec.selected_on_ == "training" and rec.val_macro_f1_ is None
+    x_train, y_train = _train(184)
+    assert rec.fit_macro_f1_ == pytest.approx(macro_f1(y_train, rec.predict(x_train)))
+
+
+def test_finetune_without_validation_keeps_the_weights_of_the_last_epoch(monkeypatch):
+    # Reference: the same training with validation, where every epoch scores higher than the
+    # one before (a fake score), so that run keeps the weights of its last epoch.
+    x_train, y_train, x_val, y_val = data(185, per_class_train=2)
+    settings = {**TINY, "max_epochs": 3, "patience": 3}
+    no_val = MantisRecognizer(rate_hz=RATE_HZ, seed=6, mode="finetune", **settings)
+    no_val.fit(x_train, y_train)
+    calls = []
+    monkeypatch.setattr(mantis_module, "macro_f1", lambda *a: calls.append(1) or len(calls) / 10)
+    last = MantisRecognizer(rate_hz=RATE_HZ, seed=6, mode="finetune", **settings)
+    last.fit(x_train, y_train, x_val, y_val)
+    assert last.best_epoch_ == 3
+    assert [h["train_loss"] for h in no_val.history_] == [h["train_loss"] for h in last.history_]
+    x = _windows(2)
+    np.testing.assert_array_equal(no_val.predict_proba(x), last.predict_proba(x))
+
+
+@pytest.mark.parametrize("mode, c", [("frozen", 10.0), ("finetune", None)])
+def test_without_validation_the_training_windows_need_every_class(mode, c):
+    x_train, y_train = _train(186)
+    keep = y_train != "push"
+    rec = MantisRecognizer(rate_hz=RATE_HZ, mode=mode, C=c, **TINY)
+    with pytest.raises(ValueError, match=r"training windows have no examples of: \['push'\]"):
+        rec.fit(x_train[keep], y_train[keep])
+
+
+@pytest.mark.parametrize("give", ["x_val", "y_val"])
+def test_only_one_of_the_validation_arguments_is_an_error(give):
+    x_train, y_train, x_val, y_val = data(187)
+    kwargs = {"x_val": x_val} if give == "x_val" else {"y_val": y_val}
+    with pytest.raises(ValueError, match="give both x_val and y_val, or neither of them"):
+        MantisRecognizer(rate_hz=RATE_HZ, C=10.0, **TINY).fit(x_train, y_train, **kwargs)
+
+
+@pytest.mark.parametrize("mode, c", [("frozen", 10.0), ("finetune", None)])
+def test_without_validation_the_same_seed_gives_identical_predictions(mode, c):
+    x_train, y_train = _train(188)
+    x = _windows(1)
+    a = MantisRecognizer(rate_hz=RATE_HZ, seed=8, mode=mode, C=c, **TINY).fit(x_train, y_train)
+    b = MantisRecognizer(rate_hz=RATE_HZ, seed=8, mode=mode, C=c, **TINY).fit(x_train, y_train)
+    np.testing.assert_array_equal(a.predict_proba(x), b.predict_proba(x))
+
+
+@pytest.mark.parametrize("which", ["frozen_without_validation", "finetuned_without_validation"])
+def test_a_run_without_validation_is_saved_and_loaded(request, tmp_path, which):
+    rec = request.getfixturevalue(which)
+    rec.save(tmp_path, dataset_version="synthetic-v1")
+    record = _record(tmp_path)
+    assert record["selected_on"] == "training"
+    assert record["val_macro_f1"] is None
+    assert record["fit_macro_f1"] == pytest.approx(rec.fit_macro_f1_)
+    assert record["settings"]["C"] == rec.settings["C"]
+    loaded = MantisRecognizer.load(tmp_path)
+    assert (loaded.selected_on_, loaded.val_macro_f1_) == ("training", None)
+    assert loaded.fit_macro_f1_ == pytest.approx(rec.fit_macro_f1_)
+    assert loaded.settings == rec.settings
+    if rec.settings["mode"] == "frozen":
+        assert record["c"] == loaded.c_ == 10.0
+    else:
+        assert record["epochs_trained"] == record["best_epoch"] == TINY["max_epochs"]
+    x = _windows(2)
+    np.testing.assert_array_equal(loaded.predict_proba(x), rec.predict_proba(x))
+
+
+def test_a_run_with_validation_records_it(trained, tmp_path):
+    trained.save(tmp_path, dataset_version="synthetic-v1")
+    record = _record(tmp_path)
+    assert record["selected_on"] == "validation"
+    assert record["fit_macro_f1"] == pytest.approx(record["val_macro_f1"])
+    assert record["settings"]["C"] is None
+    loaded = MantisRecognizer.load(tmp_path)
+    assert loaded.selected_on_ == "validation"
+    assert loaded.fit_macro_f1_ == pytest.approx(trained.val_macro_f1_)
+
+
+def test_a_run_saved_before_fitting_without_validation_loads_as_a_grid_validation_run(trained,
+                                                                                       tmp_path):
+    # Runs saved before this change always had validation windows and chose C from the grid.
+    trained.save(tmp_path, dataset_version="synthetic-v1")
+    record = _record(tmp_path)
+    del record["selected_on"], record["fit_macro_f1"], record["settings"]["C"]
+    (tmp_path / mantis_module.RECORD_FILE).write_text(json.dumps(record), encoding="utf-8")
+    loaded = MantisRecognizer.load(tmp_path)
+    assert loaded.settings["C"] is None
+    assert loaded.selected_on_ == "validation"
+    assert loaded.val_macro_f1_ == loaded.fit_macro_f1_ == pytest.approx(trained.val_macro_f1_)
+    x = _windows(1)
+    np.testing.assert_array_equal(loaded.predict_proba(x), trained.predict_proba(x))
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"selected_on": "test"}, "selected_on"),
+    ({"selected_on": "validation", "val_macro_f1": None}, "val_macro_f1"),
+    ({"selected_on": "training", "val_macro_f1": 0.5}, "val_macro_f1"),
+    ({"fit_macro_f1": "high"}, "fit_macro_f1"),
+    ({"c": 1.0}, "fixed C"),  # the record's C differs from its fixed C setting
+])
+def test_a_run_record_with_a_wrong_selection_gives_a_clear_error(frozen_without_validation,
+                                                                  tmp_path, change, message):
+    frozen_without_validation.save(tmp_path, dataset_version="synthetic-v1")
+    record = {**_record(tmp_path), **change}
+    if change.get("selected_on") == "validation":
+        record["fit_macro_f1"] = 0.5
+    (tmp_path / mantis_module.RECORD_FILE).write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        MantisRecognizer.load(tmp_path)
+
+
+@pytest.mark.parametrize("value", [0, -1.0, "10", True])
+def test_a_bad_fixed_c_in_the_run_record_is_an_error(frozen_without_validation, tmp_path, value):
+    frozen_without_validation.save(tmp_path, dataset_version="synthetic-v1")
+    record = _record(tmp_path)
+    record["settings"]["C"] = value
+    (tmp_path / mantis_module.RECORD_FILE).write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ValueError, match="C must be"):
+        MantisRecognizer.load(tmp_path)
