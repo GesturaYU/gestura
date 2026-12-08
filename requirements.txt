@@ -3,3 +3,6 @@ numpy
 matplotlib
 pytest
 sounddevice; sys_platform == "darwin"
+scikit-learn==1.9.1
+pandas==2.3.3  # below 3.0: mantis-tsfm 1.1.0 requires pandas<3.0
+PySide6-Essentials==6.12.1  # setup application prototype (GES-93)

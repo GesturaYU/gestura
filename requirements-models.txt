@@ -1,0 +1,6 @@
+# Model work only (GES-89, GES-92). Not needed for recording.
+# On Linux (CPU) or for a GPU, install torch first; see CONTRIBUTING.md, Setup.
+-r requirements.txt
+torch==2.15.0
+mantis-tsfm==1.1.0
+safetensors==0.8.0  # imported directly by the Mantis recognizer (GES-92)

@@ -2,6 +2,40 @@
 
 How the team works in this repository.
 
+## Setup
+
+Use Python 3.13 (3.11 is the minimum). On Windows, cued sessions need 3.13 or newer, because Python 3.12 gives `host_monotonic_ns` in 15 ms steps (see the reader README).
+
+Create a virtual environment in the repository folder and install the packages you need:
+
+| Work | Command |
+|---|---|
+| Recording, dataset, evaluation, tests and the setup application prototype | `python -m pip install -r requirements.txt` |
+| Model training (from-scratch model, Mantis) | `python -m pip install -r requirements-models.txt` |
+
+`requirements-models.txt` includes `requirements.txt` and adds `torch` and `mantis-tsfm`. The recording computers do not need it.
+
+Notes on PyTorch:
+
+- On Windows and macOS, the `torch` package from PyPI is the CPU build.
+- On Linux, the PyPI package also installs the CUDA libraries (several GB). For a CPU-only setup, install the pinned version from the CPU index first, then the file:
+
+  ```
+  python -m pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+  python -m pip install -r requirements-models.txt
+  ```
+
+- To train on a GPU, install the CUDA build of the same `torch` version first, then the file. The CUDA build of `torch` 2.15.0 is on the `cu132` index (`cu130` stops at 2.14.x). Without this step, pip replaces a CUDA build with the CPU build from PyPI:
+
+  ```
+  python -m pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cu132
+  python -m pip install -r requirements-models.txt
+  ```
+
+- `torch` 2.15.0 has macOS packages for Apple Silicon only, not for Intel Macs.
+
+Package versions of new dependencies are pinned. `pandas` stays below 3.0 because `mantis-tsfm` 1.1.0 requires `pandas<3.0`.
+
 ## Workflow: GitHub Flow
 
 - `main` always works. Nobody pushes to it directly; the ruleset on `main` rejects direct pushes.
@@ -50,5 +84,6 @@ The Jira key in branch names, commits and pull request titles links the work to 
 
 ## Other rules
 
+- Changes to shared setup files (`requirements*.txt`) go to `main` first in a small pull request, before the stories that need them. Update your branch from `main` before requesting a review.
 - Never commit recordings or participant data. They go under `data/`, which is in `.gitignore`. The repository is public.
 - Everything in the repository (code, comments, documents, commit messages) is written in English.
