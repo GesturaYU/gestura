@@ -3,8 +3,12 @@
 With real receivers (one or two), into the private dataset folder outside the repository:
 
     python -m gestura.app.collection.record_session --setup <room setup>.json \
-        --out "<private folder>/Gestura CSI Recordings" --participant P1 --recorder P2 \
-        --room R1 --room-type campus --other-people 1 --recorder-in-room
+        --out "<private folder>/Gestura CSI Recordings" --participant P1 --recorder P1 \
+        --room R1 --room-type campus --other-people 0
+
+The participant records themselves here (--recorder equals --participant, nobody else in the
+room). When another member records from inside the room: --recorder P2 --other-people 1
+--recorder-in-room.
 
 Dry run without boards (test data, written under data/dry_runs/, ignored by git):
 
@@ -99,7 +103,7 @@ def load_setup(path):
                    if entry.get(k) in (None, "")]
         if missing:
             raise ValueError(f"{path}: placement of {r['receiver_id']} lacks {', '.join(missing)}")
-    sender ={**data["sender"], **board}
+    sender = {**data["sender"], **board}
     setup = {
         "sender": {k: sender.get(k) for k in ("board_id", "firmware_commit", "channel",
                                               "bandwidth_mhz", "configured_packet_rate_hz")},

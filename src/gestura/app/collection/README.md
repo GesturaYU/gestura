@@ -44,8 +44,12 @@ Use Python 3.13 or newer on Windows: Python 3.12 gives host timestamps in about 
 
 ```
 $env:PYTHONPATH = "src"
-py -m gestura.app.collection.record_session --setup "<private folder>\setup-R1.json" --out "<private folder>\Gestura CSI Recordings" --participant P1 --recorder P2 --room R1 --room-type campus --other-people 1 --recorder-in-room
+py -m gestura.app.collection.record_session --setup "<private folder>\setup-R1.json" --out "<private folder>\Gestura CSI Recordings" --participant P1 --recorder P1 --room R1 --room-type campus --other-people 0
 ```
+
+Here the participant records themselves (GES-83, GES-84): `--recorder` is the participant's own
+code and nobody else is in the room. When another member records from inside the room, use
+`--recorder P2 --other-people 1 --recorder-in-room` (the recorder counts as another person).
 
 `--out` is the dataset root; the session goes to `sessions/<date>_<session_id>/` inside it. The
 tool refuses an `--out` inside the repository, so no recording can be committed. A receiver that
