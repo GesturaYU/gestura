@@ -25,7 +25,13 @@ Notes on PyTorch:
   python -m pip install -r requirements-models.txt
   ```
 
-- To train on a GPU, install the matching CUDA build of the same `torch` version from pytorch.org before installing `requirements-models.txt`.
+- To train on a GPU, install the CUDA build of the same `torch` version first, then the file. The CUDA build of `torch` 2.15.0 is on the `cu132` index (`cu130` stops at 2.14.x). Without this step, pip replaces a CUDA build with the CPU build from PyPI:
+
+  ```
+  python -m pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cu132
+  python -m pip install -r requirements-models.txt
+  ```
+
 - `torch` 2.15.0 has macOS packages for Apple Silicon only, not for Intel Macs.
 
 Package versions of new dependencies are pinned. `pandas` stays below 3.0 because `mantis-tsfm` 1.1.0 requires `pandas<3.0`.
