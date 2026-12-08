@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.1.0"
 
 TRIALS_COLUMNS = [
     "session_id", "trial_id", "class_label",
@@ -24,7 +24,7 @@ SESSION_KEYS = [
     "schema_version", "session_id", "recording_date", "start_time_utc", "end_time_utc",
     "participant_code", "room_id", "room_type", "room_role", "session_type",
     "sender", "receivers", "placement",
-    "other_people_present", "other_people_count", "recorder_in_room",
+    "other_people_present", "other_people_count", "recorder_in_room", "recorder_code",
     "signal_check", "packet_metrics", "collection_tool_version",
 ]
 
@@ -77,11 +77,19 @@ def session_dir(dataset_root, session):
 
 
 def new_session(start_utc, participant_code, room_id, room_type, room_role, setup,
-                other_people_count, recorder_in_room, collection_tool_version,
+                other_people_count, recorder_in_room, recorder_code, collection_tool_version,
                 session_type="cued_trials"):
     """Build session.json before capture. `setup` holds sender, receivers and placement."""
     if not re.fullmatch(r"P[1-5]", participant_code):
         raise ValueError(f"participant_code must be P1-P5, got {participant_code!r}")
+    if not re.fullmatch(r"P[1-5]", recorder_code):
+        raise ValueError(f"recorder_code must be P1-P5, got {recorder_code!r}")
+    if recorder_code == participant_code and recorder_in_room:
+        raise ValueError("the participant records the session, so the recorder is not another person "
+                         "in the room (recorder_in_room must be false)")
+    if session_type == "continuous_no_gesture" and recorder_code != participant_code:
+        raise ValueError("a continuous recording is made by the participant, so recorder_code must "
+                         "equal participant_code")
     if not re.fullmatch(r"R[1-9][0-9]*", room_id):
         raise ValueError(f"room_id must look like R1, R2, ..., got {room_id!r}")
     if room_type not in ("residential", "campus"):
@@ -108,6 +116,7 @@ def new_session(start_utc, participant_code, room_id, room_type, room_role, setu
         "other_people_present": other_people_count > 0,
         "other_people_count": other_people_count,
         "recorder_in_room": recorder_in_room,
+        "recorder_code": recorder_code,
         "signal_check": None,
         # Filled by GES-70; the keys are present so that the file has the contract's shape.
         "packet_metrics": {rid: {**{k: None for k in PACKET_METRIC_KEYS}, "provisional": True}

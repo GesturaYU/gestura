@@ -80,7 +80,7 @@ def _setup(tmp_path):
 
 
 def _args(out):
-    return argparse.Namespace(participant="P2", room="R3", room_type="residential", room_role="dataset",
+    return argparse.Namespace(participant="P2", recorder="P1", room="R3", room_type="residential", room_role="dataset",
                               other_people=1, recorder_in_room=True, out=str(out))
 
 
@@ -190,7 +190,7 @@ def test_example_setup_file_is_complete():
 
 
 def test_cli_needs_a_setup_and_an_output_outside_the_repository(tmp_path):
-    common = ["--participant", "P1", "--room", "R1", "--room-type", "campus", "--other-people", "1"]
+    common = ["--participant", "P1", "--recorder", "P2", "--room", "R1", "--room-type", "campus", "--other-people", "1"]
     with pytest.raises(SystemExit):
         main(common + ["--out", str(tmp_path)])  # no --setup
     with pytest.raises(SystemExit):

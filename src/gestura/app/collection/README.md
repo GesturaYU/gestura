@@ -44,7 +44,7 @@ Use Python 3.13 or newer on Windows: Python 3.12 gives host timestamps in about 
 
 ```
 $env:PYTHONPATH = "src"
-py -m gestura.app.collection.record_session --setup "<private folder>\setup-R1.json" --out "<private folder>\Gestura CSI Recordings" --participant P1 --room R1 --room-type campus --other-people 1 --recorder-in-room
+py -m gestura.app.collection.record_session --setup "<private folder>\setup-R1.json" --out "<private folder>\Gestura CSI Recordings" --participant P1 --recorder P2 --room R1 --room-type campus --other-people 1 --recorder-in-room
 ```
 
 `--out` is the dataset root; the session goes to `sessions/<date>_<session_id>/` inside it. The
@@ -61,13 +61,13 @@ Windows (PowerShell):
 
 ```
 $env:PYTHONPATH = "src"
-.venv\Scripts\python.exe -m gestura.app.collection.record_session --dry-run --participant P1 --room R1 --room-type campus --other-people 1 --recorder-in-room
+.venv\Scripts\python.exe -m gestura.app.collection.record_session --dry-run --participant P1 --recorder P2 --room R1 --room-type campus --other-people 1 --recorder-in-room
 ```
 
 macOS:
 
 ```
-PYTHONPATH=src .venv/bin/python -m gestura.app.collection.record_session --dry-run --participant P1 --room R1 --room-type campus --other-people 1 --recorder-in-room
+PYTHONPATH=src .venv/bin/python -m gestura.app.collection.record_session --dry-run --participant P1 --recorder P2 --room R1 --room-type campus --other-people 1 --recorder-in-room
 ```
 
 This runs in real time with beeps and prompts (about 6 minutes). Add `--auto` for a run of a few

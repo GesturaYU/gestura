@@ -3,13 +3,13 @@
 With real receivers (one or two), into the private dataset folder outside the repository:
 
     python -m gestura.app.collection.record_session --setup <room setup>.json \
-        --out "<private folder>/Gestura CSI Recordings" --participant P1 --room R1 \
-        --room-type campus --other-people 1 --recorder-in-room
+        --out "<private folder>/Gestura CSI Recordings" --participant P1 --recorder P2 \
+        --room R1 --room-type campus --other-people 1 --recorder-in-room
 
 Dry run without boards (test data, written under data/dry_runs/, ignored by git):
 
-    python -m gestura.app.collection.record_session --dry-run --participant P1 --room R1 \
-        --room-type campus --other-people 1 --recorder-in-room
+    python -m gestura.app.collection.record_session --dry-run --participant P1 --recorder P2 \
+        --room R1 --room-type campus --other-people 1 --recorder-in-room
 
 Add --auto to a dry run to answer every prompt automatically and skip the waiting.
 """
@@ -131,7 +131,8 @@ def record(args, clock, ui, beep, cfg, plan=None, setup=None, make_source=None, 
     setup = setup or SYNTHETIC_SETUP
     version = version or f"dry-run {tool_version()}"
     session = new_session(clock.utc_now(), args.participant, args.room, args.room_type,
-                          args.room_role, setup, args.other_people, args.recorder_in_room, version)
+                          args.room_role, setup, args.other_people, args.recorder_in_room,
+                          args.recorder, version)
     folder = session_dir(args.out, session)
     receiver_ids = [r["receiver_id"] for r in session["receivers"]]
     if make_source is None:
@@ -189,6 +190,8 @@ def main(argv=None):
     p.add_argument("--auto", action="store_true", help="no prompts, no waiting (dry run only)")
     p.add_argument("--setup", help="room setup file: link, sender, receivers, placement (real receivers)")
     p.add_argument("--participant", required=True, help="P1-P5")
+    p.add_argument("--recorder", required=True,
+                   help="P1-P5 of the member who runs the recording (the participant's own code if they record themselves)")
     p.add_argument("--room", required=True, help="R1, R2, ... from the private room list")
     p.add_argument("--room-type", required=True, choices=["residential", "campus"])
     p.add_argument("--room-role", default="dataset", choices=["dataset", "final_demo"])
