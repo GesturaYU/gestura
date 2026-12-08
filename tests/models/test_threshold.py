@@ -364,3 +364,62 @@ def test_window_features_checks_the_gain_flag_too():
     x, _ = make_set(1, np.random.default_rng(65))
     with pytest.raises(ValueError, match="per_packet_gain"):
         window_features(x, RATE_HZ, per_packet_gain="no")
+
+
+# Fit without validation windows (Sprint 5: one training session per fold, no validation).
+
+def test_without_validation_the_thresholds_are_chosen_on_the_training_windows():
+    rng = np.random.default_rng(30)
+    x_train, y_train = make_set(10, rng)
+    a = ThresholdRecognizer(rate_hz=RATE_HZ).fit(x_train, y_train)
+    b = ThresholdRecognizer(rate_hz=RATE_HZ).fit(x_train, y_train, x_train, y_train)
+    assert a.thresholds_ == b.thresholds_
+    assert a.fit_macro_f1_ == b.val_macro_f1_
+
+
+def test_without_validation_the_training_windows_change_the_thresholds():
+    rng = np.random.default_rng(31)
+    x_a, y_a = make_set(10, rng)
+    x_b, y_b = make_set(10, rng, rate_hz=RATE_HZ)
+    x_b = x_b * rng.uniform(0.2, 0.4)  # weaker fluctuation: the strength threshold moves
+    a = ThresholdRecognizer(rate_hz=RATE_HZ).fit(x_a, y_a)
+    b = ThresholdRecognizer(rate_hz=RATE_HZ).fit(x_b, y_b)
+    assert a.thresholds_ != b.thresholds_
+
+
+def test_without_validation_the_training_windows_need_every_class():
+    counts = {"no_gesture": 10, "slow_wave": 10, "fast_wave": 10}  # no push windows
+    x_train, y_train = make_set(0, np.random.default_rng(32), counts=counts)
+    with pytest.raises(ValueError, match=r"training windows have no examples of: \['push'\]"):
+        ThresholdRecognizer(rate_hz=RATE_HZ).fit(x_train, y_train)
+
+
+@pytest.mark.parametrize("give", ["x_val", "y_val"])
+def test_only_one_of_the_validation_arguments_is_an_error(give):
+    rng = np.random.default_rng(33)
+    x_train, y_train = make_set(5, rng)
+    x_val, y_val = make_set(5, rng)
+    kwargs = {"x_val": x_val} if give == "x_val" else {"y_val": y_val}
+    with pytest.raises(ValueError, match="x_val and y_val"):
+        ThresholdRecognizer(rate_hz=RATE_HZ).fit(x_train, y_train, **kwargs)
+
+
+def test_the_fit_records_which_windows_chose_the_thresholds():
+    rng = np.random.default_rng(34)
+    x_train, y_train = make_set(5, rng)
+    x_val, y_val = make_set(15, rng)
+
+    with_val = ThresholdRecognizer(rate_hz=RATE_HZ).fit(x_train, y_train, x_val, y_val)
+    assert with_val.selected_on_ == "validation"
+    assert with_val.val_macro_f1_ == with_val.fit_macro_f1_
+    assert with_val.fit_macro_f1_ == pytest.approx(macro_f1(y_val, with_val.predict(x_val)))
+
+    no_val = ThresholdRecognizer(rate_hz=RATE_HZ).fit(x_train, y_train)
+    assert no_val.selected_on_ == "training"
+    assert no_val.val_macro_f1_ is None
+    assert no_val.fit_macro_f1_ == pytest.approx(macro_f1(y_train, no_val.predict(x_train)))
+
+
+def test_before_fit_nothing_is_recorded():
+    rec = ThresholdRecognizer(rate_hz=RATE_HZ)
+    assert rec.selected_on_ is None and rec.val_macro_f1_ is None and rec.fit_macro_f1_ is None

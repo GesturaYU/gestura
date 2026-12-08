@@ -2,7 +2,8 @@
 
 Classifies each window as push, slow wave, fast wave or no gesture using only
 thresholds on CSI fluctuation, so that the trained models can be compared with a
-simple reference (NFR-03). Thresholds are chosen on validation windows only.
+simple reference (NFR-03). Thresholds are chosen on validation windows when there are
+any, otherwise on the training windows (see ThresholdRecognizer.fit).
 
 Input: windows of CSI amplitude, shape (windows, receivers, time, subcarriers) as made by
 the shared window step (GES-87), or (windows, time, subcarriers) for one receiver, sampled
@@ -193,47 +194,74 @@ class ThresholdRecognizer:
         self.rate_hz = check_rate(rate_hz)
         self.per_packet_gain = check_gain_flag(per_packet_gain)
         self.thresholds_ = None
+        self.selected_on_ = None
+        self.val_macro_f1_ = None
+        self.fit_macro_f1_ = None
 
-    def fit(self, x_train, y_train, x_val, y_val):
-        """Choose the thresholds on the validation windows; the training windows are not used.
+    def fit(self, x_train, y_train, x_val=None, y_val=None):
+        """Choose the three thresholds, on the validation windows if given, else on training.
 
-        The training windows are only checked, so that every recognizer has the same call.
+        With validation windows (x_val and y_val), the thresholds are chosen on them and the
+        training windows are only checked, so that every recognizer has the same call.
+
+        Without validation windows (both None), the thresholds are chosen on the training
+        windows with the same procedure. This is the Sprint 5 case: each evaluation fold
+        trains on one session and tests on the other, and the split protocol does not allow
+        a session to be divided, so there is no validation data. Choosing the thresholds on
+        the training windows is part of fitting, like learning weights; it is not model
+        selection, because the rule and its settings are fixed in advance, and it uses no
+        test windows. Giving only one of x_val and y_val is an error.
+
+        The windows that chose the thresholds must hold all four classes.
+
+        After fitting:
+          selected_on_   "validation" or "training": which windows chose the thresholds;
+          fit_macro_f1_  macro-F1 on those windows (an optimistic number, not a test result);
+          val_macro_f1_  the same number with validation windows, None without them.
         """
+        if (x_val is None) != (y_val is None):
+            raise ValueError("give both x_val and y_val, or neither of them")
         x_train = _check_windows(x_train)
-        _check_labels(y_train, x_train.shape[0])
-        x_val = _check_windows(x_val)
-        y_val = _check_labels(y_val, x_val.shape[0])
-        missing = [label for label in CLASS_LABELS if label not in set(y_val.tolist())]
+        y_train = _check_labels(y_train, x_train.shape[0])
+        if x_val is None:
+            selected_on, x_sel, y_sel = "training", x_train, y_train
+        else:
+            x_val = _check_windows(x_val)
+            y_val = _check_labels(y_val, x_val.shape[0])
+            selected_on, x_sel, y_sel = "validation", x_val, y_val
+        missing = [label for label in CLASS_LABELS if label not in set(y_sel.tolist())]
         if missing:
-            raise ValueError(f"validation windows have no examples of: {missing}")
+            raise ValueError(f"{selected_on} windows have no examples of: {missing}")
 
-        zcr, dominant, strength = window_features(x_val, self.rate_hz, self.per_packet_gain)
+        zcr, dominant, strength = window_features(x_sel, self.rate_hz, self.per_packet_gain)
 
         # Start each threshold on its own decision, then refine all three for macro-F1.
-        gesture = y_val != "no_gesture"
-        waves = np.isin(y_val, ("push", "slow_wave", "fast_wave"))
-        push_or_slow = np.isin(y_val, ("push", "slow_wave"))
+        gesture = y_sel != "no_gesture"
+        waves = np.isin(y_sel, ("push", "slow_wave", "fast_wave"))
+        push_or_slow = np.isin(y_sel, ("push", "slow_wave"))
         t = [
             _best_split(zcr, ~gesture),
-            _best_split(dominant[waves], y_val[waves] == "fast_wave"),
-            _best_split(strength[push_or_slow], y_val[push_or_slow] == "slow_wave"),
+            _best_split(dominant[waves], y_sel[waves] == "fast_wave"),
+            _best_split(strength[push_or_slow], y_sel[push_or_slow] == "slow_wave"),
         ]
         features = (zcr, dominant, strength)
-        best = macro_f1(y_val, _apply(*features, *t))
+        best = macro_f1(y_sel, _apply(*features, *t))
         for _ in range(REFINE_ROUNDS):
             improved = False
             for k in range(3):
                 for c in _candidates(features[k]):
                     trial = list(t)
                     trial[k] = float(c)
-                    score = macro_f1(y_val, _apply(*features, *trial))
+                    score = macro_f1(y_sel, _apply(*features, *trial))
                     if score > best:
                         best, t, improved = score, trial, True
             if not improved:
                 break
 
         self.thresholds_ = {"zero_crossing_hz": t[0], "dominant_hz": t[1], "strength": t[2]}
-        self.val_macro_f1_ = best
+        self.selected_on_ = selected_on
+        self.fit_macro_f1_ = best
+        self.val_macro_f1_ = best if selected_on == "validation" else None
         return self
 
     def predict(self, x):
