@@ -894,3 +894,139 @@ def test_a_gain_setting_that_is_not_true_or_false_in_the_run_record_is_an_error(
     (tmp_path / cnn_module.RECORD_FILE).write_text(json.dumps(record), encoding="utf-8")
     with pytest.raises(ValueError, match="per_packet_gain"):
         CnnRecognizer.load(tmp_path)
+
+
+# Fit without validation windows (Sprint 5: one training session per fold, no validation).
+
+def _train(seed):
+    x_train, y_train, _, _ = data(seed)
+    return x_train, y_train
+
+
+@pytest.fixture(scope="module")
+def trained_without_validation():
+    x_train, y_train = _train(112)
+    return CnnRecognizer(rate_hz=RATE_HZ, seed=12, **TINY).fit(x_train, y_train)
+
+
+def test_without_validation_training_runs_every_epoch_without_early_stopping(monkeypatch):
+    # patience=1 would stop a run with validation early; without validation it is not used.
+    epochs = []
+    batches = cnn_module._batches
+    monkeypatch.setattr(cnn_module, "_batches", lambda *a: epochs.append(1) or batches(*a))
+    rec = CnnRecognizer(rate_hz=RATE_HZ, seed=3, **{**TINY, "max_epochs": 5, "patience": 1})
+    rec.fit(*_train(170))
+    assert len(epochs) == 5
+    assert rec.epochs_trained_ == rec.best_epoch_ == len(rec.history_) == 5
+    assert [h["epoch"] for h in rec.history_] == [1, 2, 3, 4, 5]
+    assert all(h["val_macro_f1"] is None for h in rec.history_)
+
+
+def test_without_validation_the_weights_of_the_last_epoch_are_kept(monkeypatch):
+    # Reference: the same training with validation, where every epoch scores higher than the
+    # one before (a fake score), so that run keeps the weights of its last epoch.
+    x_train, y_train, x_val, y_val = data(171)
+    settings = {**TINY, "max_epochs": 4, "patience": 4}
+    x_test, _ = make_set(3, np.random.default_rng(172), 20)
+    no_val = CnnRecognizer(rate_hz=RATE_HZ, seed=6, **settings).fit(x_train, y_train)
+
+    calls = []
+    monkeypatch.setattr(cnn_module, "macro_f1", lambda *a: calls.append(1) or len(calls) / 10)
+    last = CnnRecognizer(rate_hz=RATE_HZ, seed=6, **settings).fit(x_train, y_train, x_val, y_val)
+    assert last.best_epoch_ == 4
+    assert ([h["train_loss"] for h in no_val.history_]
+            == [h["train_loss"] for h in last.history_])
+    np.testing.assert_array_equal(no_val.predict_proba(x_test), last.predict_proba(x_test))
+
+
+def test_without_validation_the_training_windows_need_every_class():
+    x_train, y_train = _train(173)
+    keep = y_train != "push"
+    with pytest.raises(ValueError, match=r"training windows have no examples of: \['push'\]"):
+        CnnRecognizer(rate_hz=RATE_HZ, **TINY).fit(x_train[keep], y_train[keep])
+
+
+@pytest.mark.parametrize("give", ["x_val", "y_val"])
+def test_only_one_of_the_validation_arguments_is_an_error(give):
+    x_train, y_train, x_val, y_val = data(174)
+    kwargs = {"x_val": x_val} if give == "x_val" else {"y_val": y_val}
+    with pytest.raises(ValueError, match="give both x_val and y_val, or neither of them"):
+        CnnRecognizer(rate_hz=RATE_HZ, **TINY).fit(x_train, y_train, **kwargs)
+
+
+def test_the_fit_records_which_windows_chose_the_kept_weights(trained, trained_without_validation):
+    _, _, x_val, y_val = data(112)  # the data of both fixtures (seed 12)
+    x_train, y_train = _train(112)
+    assert trained.selected_on_ == "validation"
+    assert trained.val_macro_f1_ == trained.fit_macro_f1_
+    assert trained.fit_macro_f1_ == pytest.approx(macro_f1(y_val, trained.predict(x_val)))
+
+    no_val = trained_without_validation
+    assert no_val.selected_on_ == "training"
+    assert no_val.val_macro_f1_ is None
+    assert no_val.fit_macro_f1_ == pytest.approx(macro_f1(y_train, no_val.predict(x_train)))
+
+
+def test_before_fit_nothing_is_recorded():
+    rec = CnnRecognizer(rate_hz=RATE_HZ)
+    assert rec.selected_on_ is None and rec.val_macro_f1_ is None and rec.fit_macro_f1_ is None
+
+
+def test_without_validation_the_same_seed_gives_identical_predictions():
+    x_train, y_train = _train(175)
+    x_test, _ = make_set(3, np.random.default_rng(176), 20)
+    a = CnnRecognizer(rate_hz=RATE_HZ, seed=8, **TINY).fit(x_train, y_train)
+    b = CnnRecognizer(rate_hz=RATE_HZ, seed=8, **TINY).fit(x_train, y_train)
+    np.testing.assert_array_equal(a.predict_proba(x_test), b.predict_proba(x_test))
+
+
+def test_a_run_without_validation_is_saved_and_loaded(trained_without_validation, tmp_path):
+    rec = trained_without_validation
+    rec.save(tmp_path, dataset_version="synthetic-v1")
+    record = _record(tmp_path)
+    assert record["selected_on"] == "training"
+    assert record["val_macro_f1"] is None
+    assert record["fit_macro_f1"] == pytest.approx(rec.fit_macro_f1_)
+    assert record["epochs_trained"] == record["best_epoch"] == TINY["max_epochs"]
+    loaded = CnnRecognizer.load(tmp_path)
+    assert (loaded.selected_on_, loaded.val_macro_f1_) == ("training", None)
+    assert loaded.fit_macro_f1_ == pytest.approx(rec.fit_macro_f1_)
+    assert loaded.epochs_trained_ == loaded.best_epoch_ == TINY["max_epochs"]
+    x = _windows(3)
+    np.testing.assert_array_equal(loaded.predict_proba(x), rec.predict_proba(x))
+
+
+def test_a_run_with_validation_records_it(trained, tmp_path):
+    trained.save(tmp_path, dataset_version="synthetic-v1")
+    record = _record(tmp_path)
+    assert record["selected_on"] == "validation"
+    assert record["fit_macro_f1"] == pytest.approx(record["val_macro_f1"])
+    loaded = CnnRecognizer.load(tmp_path)
+    assert loaded.selected_on_ == "validation"
+    assert loaded.fit_macro_f1_ == pytest.approx(trained.val_macro_f1_)
+
+
+def test_a_run_saved_before_fitting_without_validation_loads_as_a_validation_run(trained, tmp_path):
+    # Runs saved before this change always had validation windows.
+    trained.save(tmp_path, dataset_version="synthetic-v1")
+    record = _record(tmp_path)
+    del record["selected_on"], record["fit_macro_f1"]
+    (tmp_path / cnn_module.RECORD_FILE).write_text(json.dumps(record), encoding="utf-8")
+    loaded = CnnRecognizer.load(tmp_path)
+    assert loaded.selected_on_ == "validation"
+    assert loaded.val_macro_f1_ == loaded.fit_macro_f1_ == pytest.approx(trained.val_macro_f1_)
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"selected_on": "test"}, "selected_on"),
+    ({"selected_on": "validation", "val_macro_f1": None}, "val_macro_f1"),
+    ({"selected_on": "training", "val_macro_f1": 0.5}, "val_macro_f1"),
+    ({"fit_macro_f1": "high"}, "fit_macro_f1"),
+])
+def test_a_run_record_with_a_wrong_selection_gives_a_clear_error(trained, tmp_path, change,
+                                                                  message):
+    trained.save(tmp_path, dataset_version="synthetic-v1")
+    record = {**_record(tmp_path), **change}
+    (tmp_path / cnn_module.RECORD_FILE).write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        CnnRecognizer.load(tmp_path)

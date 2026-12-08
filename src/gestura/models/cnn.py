@@ -24,12 +24,14 @@ from the validation or test windows can leak into it:
 Network: a few blocks of Conv1d + BatchNorm + ReLU (max pooling between blocks),
 global average pooling over time, dropout and a linear layer to the four classes.
 
-Training uses only the training windows for the weight updates. The validation
-windows choose when to stop: after every epoch their macro-F1 is measured, and the
-weights of the best epoch are kept (early stopping with patience).
+Training uses only the training windows for the weight updates. With validation windows,
+they choose when to stop: after every epoch their macro-F1 is measured, and the weights of
+the best epoch are kept (early stopping with patience). Without validation windows, training
+runs exactly max_epochs epochs and keeps the weights of the last one (see CnnRecognizer.fit).
 
 save() writes the weights and a run record (settings, seed, dataset version, code commit
-and whether the working tree had uncommitted changes, library versions, validation score);
+and whether the working tree had uncommitted changes, library versions, whether validation
+windows were used, their score and the epochs trained);
 load() restores a recognizer from them without any training code. No window data is saved.
 
 Reproducibility: on the CPU the same seed, settings (including num_threads), data and library
@@ -278,6 +280,9 @@ class CnnRecognizer:
             "per_packet_gain": per_packet_gain,
         })
         self.network_ = None
+        self.selected_on_ = None
+        self.val_macro_f1_ = None
+        self.fit_macro_f1_ = None
 
     def _build(self, n_subcarriers, n_receivers=1):
         s = self.settings
@@ -288,15 +293,45 @@ class CnnRecognizer:
         """Number of trainable parameters of the network for this window shape."""
         return sum(p.numel() for p in self._build(n_subcarriers, n_receivers).parameters())
 
-    def fit(self, x_train, y_train, x_val, y_val):
-        """Train on the training windows; the validation windows only choose the epoch to keep."""
+    def fit(self, x_train, y_train, x_val=None, y_val=None):
+        """Train on the training windows; validation windows, if given, choose the epoch to keep.
+
+        With validation windows (x_val and y_val), their macro-F1 is measured after every
+        epoch, training stops when it has not improved for `patience` epochs, and the weights
+        of the best epoch are kept. The validation windows never reach a weight update.
+
+        Without validation windows (both None), training runs exactly max_epochs epochs, with
+        no early stopping, and keeps the weights of the last epoch; patience is not used. This
+        is the Sprint 5 case: each evaluation fold trains on one session and tests on the
+        other, and the split protocol does not allow a session to be divided, so there is no
+        validation data. The settings, including the number of epochs, are fixed in advance,
+        so there is nothing to choose and no epoch is picked on the training windows. Giving
+        only one of x_val and y_val is an error.
+
+        The training windows, and the validation windows if given, must hold all four classes.
+
+        After fitting:
+          selected_on_     "validation" or "training": the windows behind fit_macro_f1_;
+          fit_macro_f1_    macro-F1 of the kept weights on the validation windows, or on the
+                           training windows without them (then an optimistic number, not a
+                           test result);
+          val_macro_f1_    the same number with validation windows, None without them;
+          best_epoch_      the epoch whose weights are kept (max_epochs without validation);
+          epochs_trained_  the epochs that ran (max_epochs without validation);
+          history_         per epoch: training loss and validation macro-F1 (None without).
+        """
+        if (x_val is None) != (y_val is None):
+            raise ValueError("give both x_val and y_val, or neither of them")
         gain = self.settings["per_packet_gain"]
         x_train, shape = _prepare(x_train, gain)
         y_train = _check_labels(y_train, x_train.shape[0])
-        x_val, val_shape = _prepare(x_val, gain)
-        y_val = _check_labels(y_val, x_val.shape[0])
-        _check_same_shape(shape, val_shape, "training windows have")
-        for name, y in (("training", y_train), ("validation", y_val)):
+        splits = [("training", y_train)]
+        if x_val is not None:
+            x_val, val_shape = _prepare(x_val, gain)
+            y_val = _check_labels(y_val, x_val.shape[0])
+            _check_same_shape(shape, val_shape, "training windows have")
+            splits.append(("validation", y_val))
+        for name, y in splits:
             missing = _missing_classes(y)
             if missing:
                 raise ValueError(f"{name} windows have no examples of: {missing}")
@@ -331,6 +366,9 @@ class CnnRecognizer:
                 loss.backward()
                 optimizer.step()
                 total += loss.item() * idx.numel()
+            if x_val is None:  # no early stopping: every epoch runs, the last one is kept
+                history.append({"epoch": epoch, "train_loss": total / n, "val_macro_f1": None})
+                continue
             score = macro_f1(y_val, self._predict_prepared(x_val))
             history.append({"epoch": epoch, "train_loss": total / n, "val_macro_f1": score})
             if score > best_score:
@@ -339,11 +377,18 @@ class CnnRecognizer:
             elif epoch - best_epoch >= s["patience"]:
                 break
 
-        network.load_state_dict(best_state)
         self.history_ = history
-        self.best_epoch_ = best_epoch
         self.epochs_trained_ = len(history)
-        self.val_macro_f1_ = best_score
+        if x_val is None:
+            self.selected_on_ = "training"
+            self.best_epoch_ = len(history)
+            self.val_macro_f1_ = None
+            self.fit_macro_f1_ = macro_f1(y_train, self._predict_prepared(x_train))
+        else:
+            network.load_state_dict(best_state)
+            self.selected_on_ = "validation"
+            self.best_epoch_ = best_epoch
+            self.val_macro_f1_ = self.fit_macro_f1_ = best_score
 
     def _logits(self, x):
         self.network_.eval()
@@ -396,7 +441,9 @@ class CnnRecognizer:
             "class_labels": list(CLASS_LABELS),
             "settings": self.settings,
             "n_parameters": sum(p.numel() for p in self.network_.parameters()),
+            "selected_on": self.selected_on_,
             "val_macro_f1": self.val_macro_f1_,
+            "fit_macro_f1": self.fit_macro_f1_,
             "best_epoch": self.best_epoch_,
             "epochs_trained": self.epochs_trained_,
             "created_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -454,7 +501,9 @@ class CnnRecognizer:
             raise ValueError(f"the weights in {weights} do not match the run record "
                              f"or are damaged: {str(error).splitlines()[0]}") from None
         rec.network_ = network
+        rec.selected_on_ = record["selected_on"]
         rec.val_macro_f1_ = record["val_macro_f1"]
+        rec.fit_macro_f1_ = record["fit_macro_f1"]
         rec.best_epoch_ = record["best_epoch"]
         rec.epochs_trained_ = record["epochs_trained"]
         rec.history_ = None  # not saved; the run record keeps the summary
@@ -470,7 +519,8 @@ LEGACY_SETTINGS = {"per_packet_gain": True}
 RECORD_TYPES = {"model": str, "rate_hz": _NUMBER, "seed": int, "n_receivers": int,
                 "n_subcarriers": int,
                 "n_time_samples": int, "class_labels": list, "settings": dict,
-                "val_macro_f1": _NUMBER, "best_epoch": int, "epochs_trained": int}
+                "best_epoch": int, "epochs_trained": int}
+SELECTIONS = ("validation", "training")
 
 
 def _read_record(path):
@@ -484,7 +534,18 @@ def _read_record(path):
         raise ValueError(f"{record_path} is not valid JSON: {error}") from None
     if not isinstance(record, dict):
         raise ValueError(f"{record_path} must hold a JSON object, got {type(record).__name__}")
-    for key, kind in RECORD_TYPES.items():
+    # Runs saved before fitting without validation was possible always had validation windows,
+    # and their only score was the validation score.
+    record.setdefault("selected_on", "validation")
+    if record["selected_on"] not in SELECTIONS:
+        raise ValueError(f"{record_path}: 'selected_on' must be one of {SELECTIONS}, "
+                         f"got {record['selected_on']!r}")
+    if record["selected_on"] == "validation":
+        record.setdefault("fit_macro_f1", record.get("val_macro_f1"))
+        scores = {"val_macro_f1": _NUMBER, "fit_macro_f1": _NUMBER}
+    else:
+        scores = {"val_macro_f1": type(None), "fit_macro_f1": _NUMBER}
+    for key, kind in {**RECORD_TYPES, **scores}.items():
         if key not in record:
             raise ValueError(f"{record_path} has no {key!r}")
         if isinstance(record[key], bool) or not isinstance(record[key], kind):
