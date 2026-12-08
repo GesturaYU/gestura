@@ -8,15 +8,15 @@ import pytest
 
 from gestura.app.collection.alignment import check_alignment
 from gestura.app.collection.flow import (AutoUI, FakeClock, FlowConfig, FlowError,
-                                         run_signal_check, wait_for_warmup)
+                                         run_signal_check, run_trials, wait_for_warmup)
 from gestura.app.collection.record_session import record
 from gestura.app.collection.session_files import TRIALS_COLUMNS
-from gestura.app.collection.sources import SyntheticSource
+from gestura.app.collection.sources import SourceEvent, SyntheticSource
 from gestura.app.collection.trial_plan import make_trial_plan
 
 
 def _args(out):
-    return argparse.Namespace(participant="P2", room="R3", room_type="residential",
+    return argparse.Namespace(participant="P2", recorder="P1", room="R3", room_type="residential",
                               room_role="dataset", other_people=1, recorder_in_room=True, out=str(out))
 
 
@@ -77,6 +77,80 @@ def test_signal_check_fails_below_80_packets_per_second():
     assert result["receivers"]["rx1"]["packet_rate_hz"] == pytest.approx(50.0, abs=0.2)
 
 
+def test_signal_check_fails_at_five_percent_loss_or_more():
+    clock = FakeClock()
+    source = SyntheticSource(["rx1"], clock, rate_hz=90.0, skip_ids=range(0, 100_000, 20))  # 5 % lost
+    source.start()
+    log = []
+    wait_for_warmup(source, clock, FlowConfig(), log)
+    result = run_signal_check(source, clock, FlowConfig(), log)
+    assert result["receivers"]["rx1"]["packet_rate_hz"] >= 80
+    assert result["receivers"]["rx1"]["estimated_loss_percent"] == pytest.approx(5.0, abs=0.6)
+    assert result["passed"] is False
+
+
+def test_warm_up_starts_again_after_a_header():
+    clock = FakeClock()
+    source = SyntheticSource(["rx1"], clock)
+    source.start()
+    log = []
+    wait_for_warmup(source, clock, FlowConfig(), log)
+    header = next(e.host_monotonic_ns for e in log if e.kind == "header")
+    assert sum(1 for e in log if e.kind == "record" and e.host_monotonic_ns > header) >= 100
+
+
+class RestartingSource(SyntheticSource):
+    """A receiver that restarts once at `restart_ns` (e.g. its USB cable plugged back in)."""
+
+    def __init__(self, *args, restart_ns, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.restart_ns = restart_ns
+
+    def poll(self):
+        out = super().poll()
+        if self.restart_ns is not None and self.clock.monotonic_ns() >= self.restart_ns:
+            out = sorted(out + [SourceEvent("rx1", self.restart_ns, "header")],
+                         key=lambda e: e.host_monotonic_ns)
+            self.restart_ns = None
+        return out
+
+
+class ShowUI(AutoUI):
+    def __init__(self):
+        super().__init__()
+        self.shown = []
+
+    def show(self, text):
+        self.shown.append(text)
+
+
+def _trials_with_restart(restart_after_s):
+    clock = FakeClock()
+    source = RestartingSource(["rx1"], clock, restart_ns=None)
+    source.start()
+    log, ui = [], ShowUI()
+    wait_for_warmup(source, clock, FlowConfig(), log)
+    source.restart_ns = clock.monotonic_ns() + int(restart_after_s * 1e9)
+    restart_ns = source.restart_ns
+    plan = make_trial_plan(random.Random(5), counts={"push": 1, "slow_wave": 1, "fast_wave": 0, "no_gesture": 0})
+    trials = run_trials(plan, "S1", source, clock, ui, lambda f, ms: None, FlowConfig(), log)
+    return trials, log, ui, restart_ns
+
+
+def test_a_restart_during_the_lead_in_delays_the_start_beep_until_the_warm_up():
+    trials, log, ui, restart_ns = _trials_with_restart(1.5)  # 0.5 s before the start beep
+    after = sorted(e.host_monotonic_ns for e in log if e.kind == "record" and e.host_monotonic_ns > restart_ns)
+    assert trials[0].cue_start_monotonic_ns > after[99]
+    assert any("restarted" in text for text in ui.shown)
+    assert trials[0].cue_end_monotonic_ns - trials[0].cue_start_monotonic_ns == 3_000_000_000
+
+
+def test_without_a_restart_the_start_beep_is_not_delayed():
+    trials, _, ui, _ = _trials_with_restart(1000)
+    assert ui.shown == []
+    assert trials[1].cue_start_monotonic_ns - trials[0].cue_start_monotonic_ns == 7_000_000_000
+
+
 def test_a_silent_receiver_stops_the_session_before_any_trial():
     clock = FakeClock()
     source = SyntheticSource(["rx1", "rx2"], clock, silent={"rx2"})
@@ -94,3 +168,44 @@ def test_alignment_check_reports_a_gap_in_packets():
     from gestura.app.collection.session_files import TrialRecord
     late = TrialRecord("S1", 1, "push", "", "", 9_000_000_000, 12_000_000_000)
     assert check_alignment([late], log, ["rx1"], 90.0) != []
+    marked = TrialRecord("S1", 1, "push", "", "", 9_000_000_000, 12_000_000_000, True, "other")
+    assert check_alignment([marked], log, ["rx1"], 90.0) == []  # a failed trial is not used
+
+
+class GapSource(SyntheticSource):
+    """Records stop between `gap_from_ns` and `gap_to_ns` (None: never come back, reader stopped)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.gap_from_ns = self.gap_to_ns = None
+
+    def poll(self):
+        def kept(e):
+            return not (e.kind == "record" and self.gap_from_ns is not None
+                        and e.host_monotonic_ns >= self.gap_from_ns
+                        and (self.gap_to_ns is None or e.host_monotonic_ns < self.gap_to_ns))
+        return [e for e in super().poll() if kept(e)]
+
+
+def _trials_with_gap(gap_from_s, gap_s):
+    clock = FakeClock()
+    source = GapSource(["rx1"], clock)
+    source.start()
+    log, ui = [], ShowUI()
+    wait_for_warmup(source, clock, FlowConfig(), log)
+    now = clock.monotonic_ns()
+    source.gap_from_ns = now + int(gap_from_s * 1e9)
+    source.gap_to_ns = None if gap_s is None else source.gap_from_ns + int(gap_s * 1e9)
+    plan = make_trial_plan(random.Random(5), counts={"push": 1, "slow_wave": 1, "fast_wave": 0, "no_gesture": 0})
+    return run_trials(plan, "S1", source, clock, ui, lambda f, ms: None, FlowConfig(), log), ui, source
+
+
+def test_the_start_beep_waits_while_a_receiver_sends_nothing():
+    trials, ui, source = _trials_with_gap(4.0, 6.0)  # during trial 1, until 3 s into the next lead-in
+    assert trials[1].cue_start_monotonic_ns >= source.gap_to_ns
+    assert any("No packets from rx1" in text for text in ui.shown)
+
+
+def test_a_reader_that_stops_ends_the_session_instead_of_running_empty_trials():
+    with pytest.raises(FlowError, match="No packets from rx1"):
+        _trials_with_gap(4.0, None)

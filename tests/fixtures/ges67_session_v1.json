@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "session_id": "S20261121-090000",
   "recording_date": "2026-11-21",
   "start_time_utc": "2026-11-21T09:00:00Z",
@@ -42,6 +42,7 @@
   "other_people_present": true,
   "other_people_count": 1,
   "recorder_in_room": true,
+  "recorder_code": "P2",
   "signal_check": {
     "time_utc": "2026-11-21T08:59:30Z",
     "interval_s": 10,

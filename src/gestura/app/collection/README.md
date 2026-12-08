@@ -1,4 +1,4 @@
-# Cued-trial recording flow (GES-71)
+# Cued-trial recording flow (GES-71, real receivers GES-80)
 
 Records one session of scripted trials: push, slow wave, fast wave and no gesture, with the label
 and the cue times saved automatically. The files follow
@@ -8,17 +8,54 @@ and the cue times saved automatically. The files follow
 ## What a session does
 
 1. Creates `sessions/<YYYY-MM-DD>_<session_id>/session.json` before capture.
-2. Waits for the gain warm-up: every receiver must send its header row and then 100 records.
-3. Signal check (10 s): every receiver connected and at least 80 packets/s (NFR-09). The result is
-   stored in `session.json`; the session stops if the check fails.
+2. Waits for the gain warm-up: 100 records from every receiver, counted from the session start
+   and again from every receiver restart or reconnect. On Windows opening the port does not reset
+   the receiver, so no header row arrives (reader README, "Receiver resets"); the receiver was
+   already running, and after 100 records its gain is fixed in any case.
+3. Signal check (10 s): every receiver connected, at least 80 packets/s and loss below 5 % of the
+   sender ids in the interval (NFR-09, GES-70 method). The result is stored in `session.json`
+   (`estimated_loss_percent` per receiver); the session stops if the check fails.
 4. 50 trials in random order: 10 push, 10 slow wave, 10 fast wave, 20 no gesture. For each trial
    the class is shown, a high beep starts a 3 s cue window and a low beep ends it. The recorder then
    presses Enter (OK), or types `f` and picks a reason, or types `f1`-`f4` to give the reason at once
    (failed trials stay in the file with `failed=true`). Any other answer is asked again.
+   Right before each start beep the warm-up is checked again: if a receiver restarted or
+   reconnected during the session (it boots again when its USB cable is plugged back), the start
+   beep waits until it has sent 100 records.
 5. `trials.csv` is rewritten after every trial, so an interrupted session keeps its trials.
    `end_time_utc` is written at the end.
+6. With real receivers: `receivers/<receiver_id>.ndjson` and `events.ndjson` are written by the
+   host reader (GES-69) during the session, and the final `packet_metrics` (GES-70, rate over the
+   whole capture, `provisional: false`) at the end, also when the session stops early. The tool
+   then runs the alignment check and the session validator (GES-72).
 
 Labels are matched to packets by `host_monotonic_ns`; the cue times are taken just before each beep.
+
+## Real receivers
+
+Use Python 3.13 or newer on Windows: Python 3.12 gives host timestamps in about 15 ms steps there
+(Sprint 4 test plan, C9), and the tool refuses to record with it. Install the packages with
+`python -m pip install -r requirements.txt` (the reader needs `pyserial`).
+
+1. Copy `recording-setup.example.json` to the private folder and fill it in for the room: the
+   USB serial numbers (`python -m gestura.acquisition.reader --list-ports`), the firmware commits
+   and the coded placement. Channel and bandwidth are taken from `link`.
+2. Connect the receiver(s) and power the sender, then run, from the repository root:
+
+```
+$env:PYTHONPATH = "src"
+py -m gestura.app.collection.record_session --setup "<private folder>\setup-R1.json" --out "<private folder>\Gestura CSI Recordings" --participant P1 --recorder P1 --room R1 --room-type campus --other-people 0
+```
+
+Here the participant records themselves (GES-83, GES-84): `--recorder` is the participant's own
+code and nobody else is in the room. When another member records from inside the room, use
+`--recorder P2 --other-people 1 --recorder-in-room` (the recorder counts as another person).
+
+`--out` is the dataset root; the session goes to `sessions/<date>_<session_id>/` inside it. The
+tool refuses an `--out` inside the repository, so no recording can be committed. A receiver that
+is not connected stops the tool before any file is written. During the session a disconnect,
+stall, restart or configuration mismatch is shown, so the recorder can mark the affected trial as
+failed.
 
 ## Dry run (no boards, test data)
 
@@ -28,13 +65,13 @@ Windows (PowerShell):
 
 ```
 $env:PYTHONPATH = "src"
-.venv\Scripts\python.exe -m gestura.app.collection.record_session --dry-run --participant P1 --room R1 --room-type campus --other-people 1 --recorder-in-room
+.venv\Scripts\python.exe -m gestura.app.collection.record_session --dry-run --participant P1 --recorder P2 --room R1 --room-type campus --other-people 1 --recorder-in-room
 ```
 
 macOS:
 
 ```
-PYTHONPATH=src .venv/bin/python -m gestura.app.collection.record_session --dry-run --participant P1 --room R1 --room-type campus --other-people 1 --recorder-in-room
+PYTHONPATH=src .venv/bin/python -m gestura.app.collection.record_session --dry-run --participant P1 --recorder P2 --room R1 --room-type campus --other-people 1 --recorder-in-room
 ```
 
 This runs in real time with beeps and prompts (about 6 minutes). Add `--auto` for a run of a few
@@ -47,24 +84,29 @@ On macOS the cue tones need `sounddevice` (installed from `requirements.txt`); t
 30 ms after the recorded cue time, a fixed offset. Without it they fall back to `afplay`, which can
 start 0.3-0.9 s late, and a warning is printed.
 
+A dry run writes no `receivers/*.ndjson` or `events.ndjson`, and its `packet_metrics` stay
+placeholders with `provisional: true`.
+
 ## Not yet included
 
-- Real receivers: needs the host reader (GES-69). Without `--dry-run` the tool stops with a message.
-- `packet_metrics` and loss < 5 % in the signal check: filled by GES-70; the keys are present with
-  `null` values and `provisional: true`.
-- `receivers/*.ndjson` and `events.ndjson`: written by the host reader (GES-69).
 - Continuous `continuous_no_gesture` sessions (10 minutes, no trials).
+- A restart or reconnect inside a cue window is not marked by the flow: the recorder is told and
+  marks the trial failed. The events are in `events.ndjson`, so processing (GES-87) can also
+  leave out the 100 records after them.
 
 ## Choices to confirm in review
 
 - Cue window 3 s for every class (slow wave lasts 2-3 s), 2 s lead-in, 2 s rest.
-- Signal check: 10 s, every receiver connected and at least 80 packets/s.
+- Signal check: 10 s, every receiver connected, at least 80 packets/s and loss below 5 %.
 - `trial_id` is a number from 1; failure reasons are `cue_missed`, `hand_not_through_line`,
   `wrong_gesture`, `other` (examples from the procedure, Section 7).
 
 ## Tests
 
 ```
-pip install pytest
-PYTHONPATH=src python -m pytest tests
+python -m pip install -r requirements.txt
+python -m pytest tests
 ```
+
+`tests/test_recording_with_reader.py` runs whole sessions through the host reader with fake serial
+ports (with and without a header row, 10 % loss, a missing receiver), so no board is needed.

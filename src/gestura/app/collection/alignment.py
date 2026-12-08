@@ -4,9 +4,9 @@
 def check_alignment(trials, events, receiver_ids, rate_hz, min_fraction=0.8):
     """Return a list of problems; an empty list means the labels and packets line up.
 
-    Checks: trials are in order and do not overlap, every window lies inside the captured
-    packet stream, and every receiver delivered at least `min_fraction` of the packets the
-    window should hold at `rate_hz`.
+    Checks: trials are in order and do not overlap, and for every trial not marked failed, the
+    window lies inside the captured packet stream and every receiver delivered at least
+    `min_fraction` of the packets the window should hold at `rate_hz`.
     """
     problems = []
     records = {rid: sorted(e.host_monotonic_ns for e in events
@@ -18,6 +18,8 @@ def check_alignment(trials, events, receiver_ids, rate_hz, min_fraction=0.8):
         if prev_end is not None and t.cue_start_monotonic_ns < prev_end:
             problems.append(f"trial {t.trial_id}: overlaps the previous trial")
         prev_end = t.cue_end_monotonic_ns
+        if getattr(t, "failed", False):
+            continue  # a failed trial is never used (contract Section 3); its packets need no check
         window_s = (t.cue_end_monotonic_ns - t.cue_start_monotonic_ns) / 1e9
         expected = rate_hz * window_s
         for rid, times in records.items():
