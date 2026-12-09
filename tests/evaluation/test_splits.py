@@ -3,6 +3,7 @@ import csv
 import json
 import os
 import re
+import subprocess
 from datetime import datetime, timezone
 
 import pytest
@@ -12,7 +13,10 @@ from gestura.app.collection.session_files import (TrialRecord, new_session, sess
 from gestura.evaluation.splits import (NOTE_NO_VALIDATION, NOTE_UNUSABLE, CheckFailure, Fold,
                                        SessionInfo, accepted_trials, checked_folds,
                                        held_out_participant_folds, leakage_failures,
-                                       load_session_infos, main)
+                                       load_session_infos, main, window_trials)
+from gestura.evaluation import splits
+from gestura.processing import load_windows
+from gestura.processing.synthetic import make_synthetic_session
 
 SETUP = {"sender": {}, "receivers": [{"receiver_id": "rx1"}], "placement": {}}
 LABELS = ("push", "slow_wave", "fast_wave", "no_gesture")
@@ -145,6 +149,15 @@ def test_a_trial_id_that_is_not_an_integer_names_the_file_the_line_and_trial_id(
         load_session_infos(str(tmp_path))
     assert path in str(err.value) and "line 4" in str(err.value)
     assert "'trial_id'" in str(err.value)
+
+
+def test_a_duplicate_trial_id_names_the_file_the_line_and_trial_id(tmp_path):
+    folder = write_session(tmp_path)
+    path = _edit_trials_row(folder, 2, "trial_id", "2")
+    with pytest.raises(ValueError) as err:
+        load_session_infos(str(tmp_path))
+    assert path in str(err.value) and "line 4" in str(err.value)
+    assert "'trial_id'" in str(err.value) and "already on line 3" in str(err.value)
 
 
 def test_a_cued_session_without_trials_csv_is_an_error(tmp_path):
@@ -439,7 +452,7 @@ def test_cli_two_participants_pass_and_write_the_json(tmp_path, capsys):
 
     report = json.loads(out.read_text(encoding="utf-8"))
     assert report["schema_versions"] == ["1.1.0"]
-    assert report["code_commit"] == "unknown" or re.fullmatch(r"[0-9a-f]{40}",
+    assert report["code_commit"] == "unknown" or re.fullmatch(r"[0-9a-f]{40}(-dirty)?",
                                                               report["code_commit"])
     first, second = report["folds"]
     assert first == {
@@ -493,3 +506,78 @@ def test_cli_refuses_output_in_the_repository(tmp_path, capsys):
         main([str(tmp_path), "--out", inside])
     assert err.value.code == 2 and "inside the repository" in capsys.readouterr().err
     assert not os.path.exists(inside)
+
+
+def _fake_git(head, porcelain):
+    def run(args, **kwargs):
+        out = head if args[1] == "rev-parse" else porcelain
+        return subprocess.CompletedProcess(args, 0, stdout=out + "\n", stderr="")
+    return run
+
+
+def test_code_commit_marks_uncommitted_changes(monkeypatch):
+    head = "0123456789abcdef0123456789abcdef01234567"
+    monkeypatch.setattr(splits.subprocess, "run", _fake_git(head, ""))
+    assert splits.code_commit() == head
+    monkeypatch.setattr(splits.subprocess, "run", _fake_git(head, " M src/x.py"))
+    assert splits.code_commit() == head + "-dirty"
+
+
+def test_code_commit_is_unknown_without_git(monkeypatch):
+    def missing(args, **kwargs):
+        raise FileNotFoundError("git")
+    monkeypatch.setattr(splits.subprocess, "run", missing)
+    assert splits.code_commit() == "unknown"
+
+    def failing(args, **kwargs):
+        raise subprocess.CalledProcessError(128, args)
+    monkeypatch.setattr(splits.subprocess, "run", failing)
+    assert splits.code_commit() == "unknown"
+
+
+# -- the trials the windows hold (check 5 before training) ----------------------------------
+@pytest.fixture(scope="module")
+def windowed(tmp_path_factory):
+    """Two synthetic sessions with receiver streams: P1 (trial 2 failed, trial 4 loses 40 %
+    of its ids) and P3. Returns (infos, windows, the fold that holds out P3)."""
+    root = tmp_path_factory.mktemp("windowed")
+    make_synthetic_session(root, failed={2: "wrong_gesture"}, drop_in_trials=[4])
+    other = make_synthetic_session(root, start_utc=datetime(2026, 12, 2, 9, tzinfo=timezone.utc))
+    path = os.path.join(other, "session.json")
+    with open(path, encoding="utf-8") as f:
+        meta = json.load(f)
+    meta["participant_code"] = "P3"  # the synthetic writer always writes P1
+    write_session_json(path, meta)
+    infos = load_session_infos(str(root))
+    (fold,) = [f for f in held_out_participant_folds(infos) if f.held_out == "P3"]
+    return infos, load_windows(str(root)), fold
+
+
+def _used(windows, fold):
+    return {"train": window_trials(windows.of_sessions(fold.train_ids)),
+            "validation": window_trials(windows.of_sessions(fold.validation_ids)),
+            "test": window_trials(windows.of_sessions(fold.test_ids))}
+
+
+def test_window_trials_can_be_fewer_than_accepted_trials_and_pass_the_checks(windowed):
+    infos, windows, fold = windowed
+    accepted, _ = accepted_trials(fold, infos)
+    used = _used(windows, fold)
+    (p1,) = fold.train_ids
+    assert [t for _, t, _ in accepted["train"]] == [1, 3, 4, 5, 6, 7, 8]
+    assert [t for _, t, _ in used["train"]] == [1, 3, 5, 6, 7, 8]  # trial 4: missing_ids
+    assert all(sid == p1 and type(t) is int and type(label) is str
+               for sid, t, label in used["train"])
+    assert set(used["train"]) < set(accepted["train"])
+    assert used["test"] == accepted["test"] and used["validation"] == ()
+    assert leakage_failures(fold, infos, used) == ()
+
+
+def test_a_window_trial_moved_to_another_side_is_rejected_by_check_5(windowed):
+    infos, windows, fold = windowed
+    used = _used(windows, fold)
+    moved = used["test"][0]
+    leaking = {"train": used["train"] + (moved,), "validation": (), "test": used["test"][1:]}
+    failures = leakage_failures(fold, infos, leaking)
+    assert failures == (CheckFailure(5, f"train: trial {moved[1]} of session {moved[0]} is used, "
+                                        "but the session is not in train"),)

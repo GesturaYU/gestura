@@ -91,7 +91,7 @@ def _read_trials_csv(path, session_id):
         for key in TRIAL_FIELDS:
             if key not in (reader.fieldnames or ()):
                 raise _missing(path, key)
-        trials = []
+        trials, seen = [], {}  # seen: trial_id -> line
         for line_no, row in enumerate(reader, start=2):
             for key in TRIAL_FIELDS:
                 if not row.get(key):
@@ -107,6 +107,10 @@ def _read_trials_csv(path, session_id):
             except ValueError:
                 raise ValueError(f"{path}, line {line_no}: field 'trial_id' must be an integer, "
                                  f"got {row['trial_id']!r}") from None
+            if trial_id in seen:
+                raise ValueError(f"{path}, line {line_no}: field 'trial_id' {trial_id} is "
+                                 f"already on line {seen[trial_id]}")
+            seen[trial_id] = line_no
             trials.append((trial_id, row["class_label"], row["failed"] == "true"))
     return tuple(trials)
 
@@ -235,6 +239,21 @@ def accepted_trials(fold, sessions):
     return trials, counts
 
 
+def window_trials(windows):
+    """The trials that a gestura.processing Windows object actually holds, as
+    (session_id, trial_id, class_label) in window order, each trial once.
+
+    gestura.processing leaves out more windows than the failed trials (short_cue,
+    missing_ids, warm_up, sender_restart, no_packets), so these can be fewer than
+    accepted_trials. Pass them per side to leakage_failures before training, so that check 5
+    runs on the trials that are used.
+    """
+    seen = {}
+    for sid, tid, label in zip(windows.session_id, windows.trial_id, windows.class_label):
+        seen.setdefault((str(sid), int(tid)), str(label))  # sliding windows: one entry per trial
+    return tuple((sid, tid, label) for (sid, tid), label in seen.items())
+
+
 # -- leakage checks (Section 5) -------------------------------------------------------------
 @dataclass(frozen=True)
 class CheckFailure:
@@ -343,13 +362,19 @@ def checked_folds(folds, sessions):
 
 # -- command line ---------------------------------------------------------------------------
 def code_commit():
-    """The commit of the evaluation code (Section 6), or "unknown" outside a git checkout."""
+    """The commit of the evaluation code (Section 6), with "-dirty" when the working tree has
+    uncommitted changes, or "unknown" when git is not available."""
+    def git(*args):
+        return subprocess.run(["git", *args], cwd=REPO_ROOT, capture_output=True, text=True,
+                              check=True).stdout.strip()
     try:
-        out = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, capture_output=True,
-                             text=True, check=True)
+        commit = git("rev-parse", "HEAD")
+        dirty = bool(git("status", "--porcelain"))
     except (OSError, subprocess.CalledProcessError):
         return "unknown"
-    return out.stdout.strip() or "unknown"
+    if not commit:
+        return "unknown"
+    return commit + "-dirty" if dirty else commit
 
 
 def fold_report(fold, sessions, failures):

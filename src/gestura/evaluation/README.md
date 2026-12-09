@@ -17,7 +17,8 @@ GES-86 covers:
 
 ```python
 from gestura.evaluation.splits import (accepted_trials, checked_folds,
-                                       held_out_participant_folds, load_session_infos)
+                                       held_out_participant_folds, leakage_failures,
+                                       load_session_infos, window_trials)
 from gestura.processing import Normalizer, load_windows
 
 root = "<private folder>/Gestura CSI Recordings"
@@ -26,14 +27,24 @@ folds = held_out_participant_folds(sessions)
 passed, rejected = checked_folds(folds, sessions)    # only passed folds may give a result
 windows = load_windows([root])
 for fold in passed:
-    trials, counts = accepted_trials(fold, sessions)  # per side, failed trials left out
-    train = windows.of_sessions(fold.train_ids)
+    _, counts = accepted_trials(fold, sessions)       # per side, failed trials left out
+    sides = {"train": windows.of_sessions(fold.train_ids),
+             "validation": windows.of_sessions(fold.validation_ids),
+             "test": windows.of_sessions(fold.test_ids)}
+    used = {side: window_trials(w) for side, w in sides.items()}
+    if leakage_failures(fold, sessions, used):        # check 5 on the trials actually used
+        continue                                      # no result for this fold
     norm = Normalizer.fit(windows, fold.train_ids)    # statistics from training only
-    test = norm.transform(windows.of_sessions(fold.test_ids))
+    train = norm.transform(sides["train"])
+    test = norm.transform(sides["test"])
 ```
 
-`gestura.processing` leaves failed trials out of the windows (`failed_trial`), so the windows of
-a fold hold the same trials as `accepted_trials`.
+`gestura.processing` leaves out the windows of failed trials (`failed_trial`), but also windows
+for `short_cue`, `missing_ids`, `warm_up`, `sender_restart` and `no_packets`. The windows of a
+fold can therefore hold fewer trials than `accepted_trials`, which counts the trials in
+`trials.csv`. `window_trials(windows)` gives the trials that the windows actually hold, as
+`(session_id, trial_id, class_label)`, one entry per trial also for sliding windows; check 5 is
+run on these before any training.
 
 ## Folds
 
@@ -67,7 +78,7 @@ hand: it does not trust the fold builder and looks every session up by `session_
 | 0 | The fold is not usable: no training sessions. Not a Section 5 check. |
 | 1 | A `session_id` is in more than one of train, validation and test (so a test session is in the final training set), or a `session_id` is not among the loaded sessions. |
 | 2 | A training or validation session is of the held-out participant, or the held-out participant was the recorder in its room. Other comparisons fail this check until their check 2 exists. |
-| 5 | A trial that is used is failed in `trials.csv`, does not exist, has another `class_label` than `trials.csv`, or belongs to a session that is not on its side of the fold. The trials default to `accepted_trials(fold, sessions)`. |
+| 5 | A trial that is used is failed in `trials.csv`, does not exist, has another `class_label` than `trials.csv`, or belongs to a session that is not on its side of the fold. The trials default to `accepted_trials(fold, sessions)`; before training, pass the trials of the windows (`window_trials`). |
 
 ## Sprint 5
 
@@ -97,8 +108,9 @@ reason, and PASSED or REJECTED with the failures.
 the held-out code, the validation group, the training, validation and test `session_id`s, the
 excluded sessions, the notes, the accepted trials per class per side, `passed` and the failures;
 for the whole run the `schema_version` values of the sessions and the commit of the evaluation
-code (`git rev-parse HEAD`, or `unknown`). It is refused inside the repository, because the
-session ids and codes of real sessions stay in the private folder.
+code (`git rev-parse HEAD`, with `-dirty` appended when `git status --porcelain` shows
+uncommitted changes, or `unknown` when git is not available). It is refused inside the
+repository, because the session ids and codes of real sessions stay in the private folder.
 
 | Exit code | Meaning |
 |---|---|
