@@ -8,7 +8,8 @@ import pytest
 
 from gestura.app.collection.session_files import (TrialRecord, new_session, session_dir,
                                                   to_rfc3339, write_session_json, write_trials_csv)
-from gestura.evaluation.splits import SessionInfo, load_session_infos
+from gestura.evaluation.splits import (NOTE_NO_VALIDATION, NOTE_UNUSABLE, SessionInfo,
+                                       held_out_participant_folds, load_session_infos)
 
 SETUP = {"sender": {}, "receivers": [{"receiver_id": "rx1"}], "placement": {}}
 LABELS = ("push", "slow_wave", "fast_wave", "no_gesture")
@@ -148,3 +149,126 @@ def test_a_cued_session_without_trials_csv_is_an_error(tmp_path):
     os.remove(os.path.join(folder, "trials.csv"))
     with pytest.raises(FileNotFoundError, match="trials.csv"):
         load_session_infos(str(tmp_path))
+
+
+# -- held-out participant folds (Sections 2.2, 3 and 8) -------------------------------------
+def at(day, hour=9):
+    return datetime(2026, 12, day, hour, 0, tzinfo=timezone.utc)
+
+
+def ids_of(infos, **match):
+    return {i.session_id for i in infos if all(getattr(i, k) == v for k, v in match.items())}
+
+
+def assert_whole_and_disjoint(fold, eligible_ids):
+    train, val, test = set(fold.train_ids), set(fold.validation_ids), set(fold.test_ids)
+    assert not (train & val or train & test or val & test)
+    assert len(fold.train_ids) == len(train) and len(fold.test_ids) == len(test)
+    excluded = {sid for sid, _ in fold.excluded}
+    assert train | val | test | (excluded & eligible_ids) == eligible_ids
+
+
+def test_five_participants_give_five_folds_with_the_cyclic_next_as_validation(tmp_path):
+    for n in range(1, 6):
+        write_session(tmp_path, participant_code=f"P{n}", room_id=f"R{n}", start=at(n))
+    infos = load_session_infos(str(tmp_path))
+    folds = held_out_participant_folds(infos)
+    assert [f.held_out for f in folds] == ["P1", "P2", "P3", "P4", "P5"]
+    assert [f.validation_group for f in folds] == ["P2", "P3", "P4", "P5", "P1"]
+    eligible = {i.session_id for i in infos}
+    for f in folds:
+        assert f.comparison == "held_out_participant" and f.usable and f.notes == ()
+        assert set(f.test_ids) == ids_of(infos, participant_code=f.held_out)
+        assert set(f.validation_ids) == ids_of(infos, participant_code=f.validation_group)
+        assert len(f.train_ids) == 3 and f.excluded == ()
+        assert_whole_and_disjoint(f, eligible)
+
+
+def test_validation_wraps_around_the_codes_that_are_present(tmp_path):
+    for n, code in enumerate(["P1", "P3", "P5"], start=1):
+        write_session(tmp_path, participant_code=code, start=at(n))
+    folds = held_out_participant_folds(load_session_infos(str(tmp_path)))
+    assert {f.held_out: f.validation_group for f in folds} == {"P1": "P3", "P3": "P5", "P5": "P1"}
+
+
+def test_sprint_5_two_self_recorded_participants_have_an_empty_validation(tmp_path):
+    write_session(tmp_path, participant_code="P1", room_id="R1", start=at(4))
+    write_session(tmp_path, participant_code="P2", room_id="R6", start=at(5))
+    infos = load_session_infos(str(tmp_path))
+    folds = held_out_participant_folds(infos)
+    assert [f.held_out for f in folds] == ["P1", "P2"]
+    for f, other in zip(folds, ["P2", "P1"]):
+        assert f.usable and f.excluded == ()
+        assert set(f.train_ids) == ids_of(infos, participant_code=other) and len(f.train_ids) == 1
+        assert f.validation_ids == () and f.validation_group is None
+        assert f.notes == (NOTE_NO_VALIDATION,)
+        assert set(f.test_ids) == ids_of(infos, participant_code=f.held_out)
+
+
+def test_a_session_recorded_in_the_room_by_the_held_out_participant_leaves_that_fold_only(tmp_path):
+    write_session(tmp_path, participant_code="P1", start=at(1))
+    write_session(tmp_path, participant_code="P2", recorder_code="P1", recorder_in_room=True,
+                  start=at(2))
+    write_session(tmp_path, participant_code="P3", start=at(3))
+    infos = load_session_infos(str(tmp_path))
+    (p2_session,) = ids_of(infos, participant_code="P2")
+    folds = {f.held_out: f for f in held_out_participant_folds(infos)}
+    assert folds["P1"].excluded == ((p2_session, "held_out_recorder"),)
+    assert p2_session not in folds["P1"].train_ids + folds["P1"].validation_ids
+    assert folds["P1"].validation_ids == () and folds["P1"].notes == (NOTE_NO_VALIDATION,)
+    assert p2_session in folds["P3"].train_ids + folds["P3"].validation_ids
+    assert folds["P3"].excluded == ()
+    assert_whole_and_disjoint(folds["P1"], {i.session_id for i in infos})
+
+
+def test_the_same_setup_with_self_recording_is_not_left_out(tmp_path):
+    write_session(tmp_path, participant_code="P1", start=at(1))
+    write_session(tmp_path, participant_code="P2", start=at(2))  # recorder P2, not in the room
+    write_session(tmp_path, participant_code="P3", recorder_code="P1", recorder_in_room=False,
+                  start=at(3))  # P1 recorded remotely: not in the room, so not left out
+    infos = load_session_infos(str(tmp_path))
+    for f in held_out_participant_folds(infos):
+        assert f.excluded == ()
+        assert_whole_and_disjoint(f, {i.session_id for i in infos})
+
+
+def test_final_demo_and_continuous_sessions_are_never_in_a_fold(tmp_path):
+    write_session(tmp_path, participant_code="P1", start=at(1))
+    write_session(tmp_path, participant_code="P2", start=at(2))
+    write_session(tmp_path, participant_code="P3", start=at(3))
+    write_session(tmp_path, participant_code="P1", room_id="R9", room_role="final_demo", start=at(4))
+    write_session(tmp_path, participant_code="P2", session_type="continuous_no_gesture", start=at(5))
+    infos = load_session_infos(str(tmp_path))
+    (demo,) = ids_of(infos, room_role="final_demo")
+    (continuous,) = ids_of(infos, session_type="continuous_no_gesture")
+    folds = held_out_participant_folds(infos)
+    assert len(folds) == 3
+    for f in folds:
+        assert demo not in f.train_ids + f.validation_ids + f.test_ids
+        assert continuous not in f.train_ids + f.validation_ids + f.test_ids
+        assert dict(f.excluded) == {demo: "final_demo", continuous: "continuous_no_gesture"}
+
+
+def test_all_sessions_of_a_participant_are_on_the_same_side(tmp_path):
+    day = 1
+    for code, n in [("P1", 3), ("P2", 2), ("P3", 2), ("P4", 1)]:
+        for _ in range(n):
+            write_session(tmp_path, participant_code=code, room_id=f"R{day}", start=at(day))
+            day += 1
+    infos = load_session_infos(str(tmp_path))
+    for f in held_out_participant_folds(infos):
+        for code in ("P1", "P2", "P3", "P4"):
+            own = ids_of(infos, participant_code=code)
+            sides = [side for side in (f.train_ids, f.validation_ids, f.test_ids)
+                     if own & set(side)]
+            assert len(sides) == 1 and own <= set(sides[0])
+
+
+def test_a_single_participant_gives_an_unusable_fold(tmp_path):
+    write_session(tmp_path, participant_code="P1", start=at(1))
+    write_session(tmp_path, participant_code="P2", recorder_code="P1", recorder_in_room=True,
+                  start=at(2))
+    folds = {f.held_out: f for f in held_out_participant_folds(load_session_infos(str(tmp_path)))}
+    assert not folds["P1"].usable and folds["P1"].notes == (NOTE_UNUSABLE,)
+    assert folds["P1"].train_ids == () and folds["P1"].validation_ids == ()
+    assert folds["P2"].usable

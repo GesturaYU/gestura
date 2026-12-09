@@ -2,7 +2,9 @@
 
 Implements docs/evaluation-splits-v1.md. This module reads the session metadata that the
 splits need (Section 4): `session.json` and `trials.csv` of each session, never the receiver
-streams, so that a split can be built and checked before any window is made.
+streams, so that a split can be built and checked before any window is made. From it, it
+builds the folds of the held-out participant comparison (Sections 2.2 and 3) as lists of
+whole session_ids, as gestura.processing takes them.
 """
 from __future__ import annotations
 
@@ -19,6 +21,19 @@ SESSION_FIELDS = ("session_id", "recording_date", "participant_code", "recorder_
 # Columns of trials.csv used by the splits (protocol Section 4).
 TRIAL_FIELDS = ("session_id", "trial_id", "class_label", "failed")
 CONTINUOUS = "continuous_no_gesture"
+CUED = "cued_trials"
+DATASET = "dataset"
+HELD_OUT_PARTICIPANT = "held_out_participant"
+
+# Why a session is left out of a fold.
+EXCLUDED_REASONS = {
+    "final_demo": "room_role is final_demo: never used for training or validation (Section 1)",
+    "continuous_no_gesture": "continuous recording: not part of the classification splits "
+                             "(Section 1)",
+    "held_out_recorder": "the held-out participant was the recorder in the room (Section 2.2)",
+}
+NOTE_NO_VALIDATION = "validation empty: one training participant"
+NOTE_UNUSABLE = "unusable: no training sessions"
 
 
 @dataclass(frozen=True)
@@ -99,3 +114,81 @@ def load_session_infos(path):
     """SessionInfo of every session under `path` (a session folder, a `sessions` folder or a
     dataset root), sorted by folder name."""
     return [load_session_info(d) for d in session_dirs(path)]
+
+
+# -- folds ----------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Fold:
+    """One fold of a comparison. Every id list holds whole sessions (Section 1).
+
+    `train_ids` and `validation_ids` together are the training side; after model selection
+    the validation sessions may count as training sessions (Section 3). `excluded` holds
+    (session_id, reason) for every session that is in none of the lists, with a key of
+    EXCLUDED_REASONS. A fold without training sessions is not usable (`usable` is false).
+    """
+    comparison: str
+    held_out: str
+    train_ids: tuple
+    validation_ids: tuple
+    validation_group: str | None
+    test_ids: tuple
+    excluded: tuple = ()
+    notes: tuple = ()
+
+    @property
+    def usable(self):
+        return bool(self.train_ids)
+
+
+def _ineligible_reason(info):
+    """Why a session is not part of the classification comparisons (Section 2), or None."""
+    if info.session_type != CUED:
+        return "continuous_no_gesture"
+    if info.room_role != DATASET:
+        return "final_demo"
+    return None
+
+
+def _held_out_recorder(info, code):
+    """True if the participant `code` was in the room as the recorder (Section 2.2)."""
+    return info.recorder_in_room and info.recorder_code == code
+
+
+def held_out_participant_folds(sessions):
+    """Leave-one-participant-out folds (Section 2.2), one per participant code, sorted.
+
+    Test: all sessions of the held-out participant. Training side: the sessions of the other
+    participants, except those in which the held-out participant was the recorder in the
+    room. Validation (Section 3): all sessions of the first training participant after the
+    held-out code in cyclic order; empty when the training side has one participant
+    (Section 8, Sprint 5).
+    """
+    sessions = list(sessions)
+    ineligible = [(s.session_id, r) for s in sessions if (r := _ineligible_reason(s))]
+    eligible = [s for s in sessions if _ineligible_reason(s) is None]
+    codes = sorted({s.participant_code for s in eligible})
+    folds = []
+    for i, code in enumerate(codes):
+        test = [s for s in eligible if s.participant_code == code]
+        others = [s for s in eligible if s.participant_code != code]
+        recorder = [s for s in others if _held_out_recorder(s, code)]
+        side = [s for s in others if not _held_out_recorder(s, code)]
+        side_codes = {s.participant_code for s in side}
+        cyclic = codes[i + 1:] + codes[:i]
+        notes = []
+        if len(side_codes) > 1:
+            group = next(c for c in cyclic if c in side_codes)
+        else:
+            group = None
+            notes.append(NOTE_UNUSABLE if not side else NOTE_NO_VALIDATION)
+        folds.append(Fold(
+            comparison=HELD_OUT_PARTICIPANT,
+            held_out=code,
+            train_ids=tuple(s.session_id for s in side if s.participant_code != group),
+            validation_ids=tuple(s.session_id for s in side if s.participant_code == group),
+            validation_group=group,
+            test_ids=tuple(s.session_id for s in test),
+            excluded=tuple(ineligible) + tuple((s.session_id, "held_out_recorder")
+                                               for s in recorder),
+            notes=tuple(notes)))
+    return folds
