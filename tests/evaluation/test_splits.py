@@ -8,8 +8,10 @@ import pytest
 
 from gestura.app.collection.session_files import (TrialRecord, new_session, session_dir,
                                                   to_rfc3339, write_session_json, write_trials_csv)
-from gestura.evaluation.splits import (NOTE_NO_VALIDATION, NOTE_UNUSABLE, SessionInfo,
-                                       held_out_participant_folds, load_session_infos)
+from gestura.evaluation.splits import (NOTE_NO_VALIDATION, NOTE_UNUSABLE, CheckFailure, Fold,
+                                       SessionInfo, accepted_trials, checked_folds,
+                                       held_out_participant_folds, leakage_failures,
+                                       load_session_infos)
 
 SETUP = {"sender": {}, "receivers": [{"receiver_id": "rx1"}], "placement": {}}
 LABELS = ("push", "slow_wave", "fast_wave", "no_gesture")
@@ -264,7 +266,7 @@ def test_all_sessions_of_a_participant_are_on_the_same_side(tmp_path):
             assert len(sides) == 1 and own <= set(sides[0])
 
 
-def test_a_single_participant_gives_an_unusable_fold(tmp_path):
+def test_the_recorder_rule_can_empty_the_training_side_and_make_the_fold_unusable(tmp_path):
     write_session(tmp_path, participant_code="P1", start=at(1))
     write_session(tmp_path, participant_code="P2", recorder_code="P1", recorder_in_room=True,
                   start=at(2))
@@ -272,3 +274,148 @@ def test_a_single_participant_gives_an_unusable_fold(tmp_path):
     assert not folds["P1"].usable and folds["P1"].notes == (NOTE_UNUSABLE,)
     assert folds["P1"].train_ids == () and folds["P1"].validation_ids == ()
     assert folds["P2"].usable
+
+
+# -- accepted trials and leakage checks 1, 2 and 5 (Section 5) ------------------------------
+def hand_fold(held_out, train=(), validation=(), test=()):
+    return Fold("held_out_participant", held_out, tuple(train), tuple(validation),
+                None, tuple(test))
+
+
+@pytest.fixture
+def three(tmp_path):
+    """P1, P2, P3 self-recorded, plus a P2 session recorded in the room by P1.
+
+    Returns (infos, {name: session_id})."""
+    write_session(tmp_path, participant_code="P1", start=at(1), failed=(2,))
+    write_session(tmp_path, participant_code="P2", start=at(2))
+    write_session(tmp_path, participant_code="P3", start=at(3))
+    write_session(tmp_path, participant_code="P2", recorder_code="P1", recorder_in_room=True,
+                  start=at(4))
+    infos = load_session_infos(str(tmp_path))
+    p1, p2, p3, p2_by_p1 = (i.session_id for i in infos)
+    return infos, {"p1": p1, "p2": p2, "p3": p3, "p2_by_p1": p2_by_p1}
+
+
+def checks_of(failures):
+    return {f.check for f in failures}
+
+
+def test_folds_of_five_participants_pass_all_checks(tmp_path):
+    for n in range(1, 6):
+        write_session(tmp_path, participant_code=f"P{n}", room_id=f"R{n}", start=at(n),
+                      failed=(n % 4 + 1,))
+    infos = load_session_infos(str(tmp_path))
+    folds = held_out_participant_folds(infos)
+    for f in folds:
+        assert leakage_failures(f, infos) == ()
+    assert checked_folds(folds, infos) == (folds, [])
+
+
+def test_sprint_5_folds_pass_all_checks(tmp_path):
+    write_session(tmp_path, participant_code="P1", room_id="R1", start=at(4), failed=(3,))
+    write_session(tmp_path, participant_code="P2", room_id="R6", start=at(5))
+    infos = load_session_infos(str(tmp_path))
+    folds = held_out_participant_folds(infos)
+    passed, rejected = checked_folds(folds, infos)
+    assert passed == folds and len(passed) == 2 and rejected == []
+
+
+def test_the_folds_with_the_recorder_rule_pass_all_checks(three):
+    infos, _ = three
+    folds = held_out_participant_folds(infos)
+    passed, rejected = checked_folds(folds, infos)
+    assert passed == folds and rejected == []
+
+
+# A test session put on the training side also brings the held-out code there, so check 2
+# fails with check 1.
+@pytest.mark.parametrize("name, build, checks", [
+    ("test session also in train",
+     lambda s: hand_fold("P1", train=[s["p2"], s["p1"]], test=[s["p1"]]), {1, 2}),
+    ("test session in validation",
+     lambda s: hand_fold("P1", train=[s["p2"]], validation=[s["p3"], s["p1"]], test=[s["p1"]]),
+     {1, 2}),
+    ("unknown session_id",
+     lambda s: hand_fold("P1", train=[s["p2"], "S20260101-000000"], test=[s["p1"]]), {1}),
+    ("held-out participant's session in train",
+     lambda s: hand_fold("P2", train=[s["p1"], s["p2_by_p1"]], test=[s["p2"]]), {2}),
+    ("training session recorded in the room by the held-out participant",
+     lambda s: hand_fold("P1", train=[s["p2"], s["p2_by_p1"]], test=[s["p1"]]), {2}),
+])
+def test_a_leaking_fold_is_rejected_with_the_check_number(three, name, build, checks):
+    infos, s = three
+    fold = build(s)
+    failures = leakage_failures(fold, infos)
+    assert checks_of(failures) == checks, name
+    passed, rejected = checked_folds([fold], infos)
+    assert passed == [] and rejected == [(fold, failures)]
+
+
+def test_a_trial_list_with_a_failed_trial_is_rejected_by_check_5(three):
+    infos, s = three
+    fold = hand_fold("P1", train=[s["p2"]], validation=[s["p3"]], test=[s["p1"]])
+    trials, _ = accepted_trials(fold, infos)
+    assert leakage_failures(fold, infos, trials) == ()
+    leaking = dict(trials, test=trials["test"] + ((s["p1"], 2, "slow_wave"),))
+    failures = leakage_failures(fold, infos, leaking)
+    assert failures == (CheckFailure(5, f"test: trial 2 of session {s['p1']} is failed"),)
+
+
+def test_a_trial_that_does_not_exist_is_rejected_by_check_5(three):
+    infos, s = three
+    fold = hand_fold("P1", train=[s["p2"]], test=[s["p1"]])
+    trials = {"train": ((s["p2"], 99, "push"),), "validation": (),
+              "test": (("S20260101-000000", 1, "push"),)}
+    failures = leakage_failures(fold, infos, trials)
+    assert failures == (
+        CheckFailure(5, f"train: trial 99 of session {s['p2']} does not exist"),
+        CheckFailure(5, "test: trial 1 of session S20260101-000000 is used, but the session "
+                        "is not in test"),
+        CheckFailure(5, "test: trial 1 of session S20260101-000000 does not exist"))
+
+
+def test_a_test_trial_used_in_training_is_rejected_by_check_5(three):
+    infos, s = three
+    fold = hand_fold("P1", train=[s["p2"]], validation=[s["p3"]], test=[s["p1"]])
+    trials, _ = accepted_trials(fold, infos)
+    leaking = dict(trials, train=trials["train"] + ((s["p1"], 1, "push"),))
+    failures = leakage_failures(fold, infos, leaking)
+    assert failures == (CheckFailure(5, f"train: trial 1 of session {s['p1']} is used, but the "
+                                        "session is not in train"),)
+    assert checks_of(leakage_failures(fold, infos)) == set()  # the id lists alone are clean
+
+
+def test_a_trial_with_a_wrong_label_is_rejected_by_check_5(three):
+    infos, s = three
+    fold = hand_fold("P1", train=[s["p2"]], validation=[s["p3"]], test=[s["p1"]])
+    trials, _ = accepted_trials(fold, infos)
+    relabeled = ((s["p1"], 1, "fast_wave"),) + trials["test"][1:]
+    failures = leakage_failures(fold, infos, dict(trials, test=relabeled))
+    assert failures == (CheckFailure(5, f"test: trial 1 of session {s['p1']} is listed as "
+                                        "'fast_wave', but trials.csv has 'push'"),)
+
+
+def test_accepted_trials_leave_out_failed_trials_and_count_per_class(three):
+    infos, s = three
+    fold = hand_fold("P1", train=[s["p2"], s["p3"]], test=[s["p1"]])
+    trials, counts = accepted_trials(fold, infos)
+    # write_session labels trials 1-4 push, slow_wave, fast_wave, no_gesture; P1 trial 2 failed
+    assert trials["test"] == ((s["p1"], 1, "push"), (s["p1"], 3, "fast_wave"),
+                              (s["p1"], 4, "no_gesture"))
+    assert counts["test"] == {"push": 1, "slow_wave": 0, "fast_wave": 1, "no_gesture": 1}
+    assert len(trials["train"]) == 8 and trials["validation"] == ()
+    assert counts["train"] == {"push": 2, "slow_wave": 2, "fast_wave": 2, "no_gesture": 2}
+    assert counts["validation"] == {"push": 0, "slow_wave": 0, "fast_wave": 0, "no_gesture": 0}
+
+
+def test_an_unusable_fold_is_rejected(tmp_path):
+    write_session(tmp_path, participant_code="P1", start=at(1))
+    write_session(tmp_path, participant_code="P2", recorder_code="P1", recorder_in_room=True,
+                  start=at(2))
+    infos = load_session_infos(str(tmp_path))
+    folds = {f.held_out: f for f in held_out_participant_folds(infos)}
+    passed, rejected = checked_folds(folds.values(), infos)
+    assert passed == [folds["P2"]]
+    ((fold, failures),) = rejected
+    assert fold is folds["P1"] and checks_of(failures) == {0}
