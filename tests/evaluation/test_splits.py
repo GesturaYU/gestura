@@ -2,6 +2,7 @@
 import csv
 import json
 import os
+import re
 from datetime import datetime, timezone
 
 import pytest
@@ -11,7 +12,7 @@ from gestura.app.collection.session_files import (TrialRecord, new_session, sess
 from gestura.evaluation.splits import (NOTE_NO_VALIDATION, NOTE_UNUSABLE, CheckFailure, Fold,
                                        SessionInfo, accepted_trials, checked_folds,
                                        held_out_participant_folds, leakage_failures,
-                                       load_session_infos)
+                                       load_session_infos, main)
 
 SETUP = {"sender": {}, "receivers": [{"receiver_id": "rx1"}], "placement": {}}
 LABELS = ("push", "slow_wave", "fast_wave", "no_gesture")
@@ -419,3 +420,76 @@ def test_an_unusable_fold_is_rejected(tmp_path):
     assert passed == [folds["P2"]]
     ((fold, failures),) = rejected
     assert fold is folds["P1"] and checks_of(failures) == {0}
+
+
+# -- command line ---------------------------------------------------------------------------
+def test_cli_two_participants_pass_and_write_the_json(tmp_path, capsys):
+    data = tmp_path / "data"
+    write_session(data, participant_code="P1", room_id="R1", start=at(4), failed=(3,))
+    write_session(data, participant_code="P2", room_id="R6", start=at(5))
+    write_session(data, participant_code="P2", room_id="R9", room_role="final_demo", start=at(6))
+    infos = load_session_infos(str(data))
+    p1, p2, demo = (i.session_id for i in infos)
+    out = tmp_path / "folds.json"
+    assert main([str(data), "--out", str(out)]) == 0
+    printed = capsys.readouterr().out
+    assert "Fold P1: PASSED" in printed and "Fold P2: PASSED" in printed
+    assert NOTE_NO_VALIDATION in printed and f"excluded: {demo} (final_demo" in printed
+    assert "accepted trials, test: push 1, slow_wave 1, fast_wave 0, no_gesture 1" in printed
+
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["schema_versions"] == ["1.1.0"]
+    assert report["code_commit"] == "unknown" or re.fullmatch(r"[0-9a-f]{40}",
+                                                              report["code_commit"])
+    first, second = report["folds"]
+    assert first == {
+        "comparison": "held_out_participant", "held_out": "P1", "validation_group": None,
+        "train_ids": [p2], "validation_ids": [], "test_ids": [p1],
+        "excluded": [{"session_id": demo, "reason": "final_demo"}],
+        "notes": [NOTE_NO_VALIDATION],
+        "accepted_trials": {
+            "train": {"push": 1, "slow_wave": 1, "fast_wave": 1, "no_gesture": 1},
+            "validation": {"push": 0, "slow_wave": 0, "fast_wave": 0, "no_gesture": 0},
+            "test": {"push": 1, "slow_wave": 1, "fast_wave": 0, "no_gesture": 1}},
+        "passed": True, "failures": []}
+    assert second["held_out"] == "P2" and second["train_ids"] == [p1]
+    assert second["test_ids"] == [p2] and second["passed"]
+
+
+def test_cli_exits_1_when_a_fold_is_not_usable(tmp_path, capsys):
+    write_session(tmp_path, participant_code="P1", start=at(1))
+    write_session(tmp_path, participant_code="P2", recorder_code="P1", recorder_in_room=True,
+                  start=at(2))
+    assert main([str(tmp_path)]) == 1
+    printed = capsys.readouterr().out
+    assert "Fold P1: REJECTED" in printed and "failure, check 0" in printed
+    assert "Fold P2: PASSED" in printed
+
+
+def test_cli_exits_2_without_a_session(tmp_path, capsys):
+    assert main([str(tmp_path)]) == 2
+    assert main([str(tmp_path / "missing")]) == 2
+    assert "no session found" in capsys.readouterr().out
+
+
+def test_cli_exits_2_when_a_session_cannot_be_loaded(tmp_path, capsys):
+    write_session(tmp_path, participant_code="P1", start=at(1))
+    folder = write_session(tmp_path, participant_code="P2", start=at(2))
+    path = os.path.join(folder, "session.json")
+    with open(path, encoding="utf-8") as f:
+        meta = json.load(f)
+    del meta["participant_code"]
+    write_session_json(path, meta)
+    assert main([str(tmp_path)]) == 2
+    printed = capsys.readouterr()
+    assert path in printed.out and "'participant_code'" in printed.out
+    assert "Traceback" not in printed.out + printed.err
+
+
+def test_cli_refuses_output_in_the_repository(tmp_path, capsys):
+    write_session(tmp_path, participant_code="P1", start=at(1))
+    inside = os.path.join(os.path.dirname(__file__), "folds.json")
+    with pytest.raises(SystemExit) as err:
+        main([str(tmp_path), "--out", inside])
+    assert err.value.code == 2 and "inside the repository" in capsys.readouterr().err
+    assert not os.path.exists(inside)

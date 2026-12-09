@@ -1,4 +1,4 @@
-"""Evaluation splits and leakage checks (GES-86).
+r"""Evaluation splits and leakage checks (GES-86).
 
 Implements docs/evaluation-splits-v1.md. This module reads the session metadata that the
 splits need (Section 4): `session.json` and `trials.csv` of each session, never the receiver
@@ -6,16 +6,28 @@ streams, so that a split can be built and checked before any window is made. Fro
 builds the folds of the held-out participant comparison (Sections 2.2 and 3) as lists of
 whole session_ids, as gestura.processing takes them, and runs leakage checks 1, 2 and 5 of
 Section 5 on every fold before it may produce a result.
+
+    python -m gestura.evaluation.splits <session folder | sessions folder | dataset root>
+    python -m gestura.evaluation.splits <path> --out "<private folder>\folds.json"
+
+Prints the folds, their accepted trials per class and whether they passed the checks. --out
+writes the same as JSON (Section 6); it must be outside the repository, because the session
+ids and codes of real sessions stay in the private folder. Exit code 0: every fold passed;
+1: a fold was rejected or is not usable, or there is no fold; 2: no session under the path,
+or a session cannot be loaded.
 """
 from __future__ import annotations
 
+import argparse
 import csv
 import json
 import os
+import subprocess
 from dataclasses import dataclass
 
 from gestura.app.collection.session_files import CLASS_LABELS
 from gestura.processing import session_dirs
+from gestura.processing.__main__ import REPO_ROOT, _inside
 
 # Fields of session.json used by the splits (protocol Section 4).
 SESSION_FIELDS = ("session_id", "recording_date", "participant_code", "recorder_code",
@@ -327,3 +339,92 @@ def checked_folds(folds, sessions):
         else:
             passed.append(fold)
     return passed, rejected
+
+
+# -- command line ---------------------------------------------------------------------------
+def code_commit():
+    """The commit of the evaluation code (Section 6), or "unknown" outside a git checkout."""
+    try:
+        out = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, capture_output=True,
+                             text=True, check=True)
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+    return out.stdout.strip() or "unknown"
+
+
+def fold_report(fold, sessions, failures):
+    """One fold as a JSON-ready dict (Section 6, the part GES-86 covers)."""
+    _, counts = accepted_trials(fold, sessions)
+    return {
+        "comparison": fold.comparison,
+        "held_out": fold.held_out,
+        "validation_group": fold.validation_group,
+        "train_ids": list(fold.train_ids),
+        "validation_ids": list(fold.validation_ids),
+        "test_ids": list(fold.test_ids),
+        "excluded": [{"session_id": sid, "reason": reason} for sid, reason in fold.excluded],
+        "notes": list(fold.notes),
+        "accepted_trials": counts,
+        "passed": not failures,
+        "failures": [{"check": f.check, "message": f.message} for f in failures],
+    }
+
+
+def _counts_line(counts):
+    return ", ".join(f"{c} {n}" for c, n in counts.items())
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("path", help="a session folder, a sessions folder or a dataset root")
+    p.add_argument("--out", help=".json file outside the repository")
+    args = p.parse_args(argv)
+    if args.out and _inside(args.out, REPO_ROOT):
+        p.error("--out is inside the repository; session ids and codes of real sessions stay "
+                "in private storage")
+    if not os.path.isdir(args.path) or not session_dirs(args.path):
+        print(f"no session found under {args.path}")
+        return 2
+
+    try:
+        sessions = load_session_infos(args.path)
+    except (ValueError, FileNotFoundError) as err:
+        print(f"cannot load the sessions: {err}")
+        return 2
+    folds = held_out_participant_folds(sessions)
+    passed, rejected = checked_folds(folds, sessions)
+    failures_of = {id(f): () for f in passed}
+    failures_of.update({id(f): failures for f, failures in rejected})
+    reports = [fold_report(f, sessions, failures_of[id(f)]) for f in folds]
+    schema_versions = sorted({s.schema_version for s in sessions})
+
+    print(f"{len(sessions)} sessions, schema_version {', '.join(schema_versions)}; "
+          f"{len(folds)} held-out participant folds")
+    for r in reports:
+        print(f"\nFold {r['held_out']}: {'PASSED' if r['passed'] else 'REJECTED'}")
+        group = r["validation_group"] or f"none ({'; '.join(r['notes'])})"
+        print(f"  validation: {group}")
+        print(f"  sessions: train {len(r['train_ids'])}, validation {len(r['validation_ids'])}, "
+              f"test {len(r['test_ids'])}")
+        for side in SIDES:
+            print(f"  accepted trials, {side}: {_counts_line(r['accepted_trials'][side])}")
+        for e in r["excluded"]:
+            print(f"  excluded: {e['session_id']} ({e['reason']}: "
+                  f"{EXCLUDED_REASONS[e['reason']]})")
+        for f in r["failures"]:
+            print(f"  failure, check {f['check']}: {f['message']}")
+    if not folds:
+        print("no fold: no dataset session with cued trials")
+
+    if args.out:
+        with open(args.out, "w", encoding="utf-8", newline="\n") as f:
+            json.dump({"schema_versions": schema_versions, "code_commit": code_commit(),
+                       "folds": reports}, f, indent=2)
+            f.write("\n")
+        print(f"\nsaved {args.out}")
+    return 0 if folds and not rejected else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
