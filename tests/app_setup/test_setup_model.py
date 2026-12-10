@@ -1,10 +1,12 @@
 """GES-93: rules of the setup application (rooms, modes, mappings, listening), without Qt."""
 import json
+from datetime import datetime, timezone
 
 import pytest
 
 from gestura.app.setup.model import (COMMANDS, DEFAULT_MAPPING, GESTURES, MODES, Listening, MappingError,
-                                     Room, RoomStore, SimulatedTarget)
+                                     Room, RoomStore)
+from gestura.app.setup.simulated import SimulatedDevices, SimulatedTarget
 
 
 def test_default_mapping_is_the_one_of_the_sow():
@@ -116,3 +118,74 @@ def test_a_rooms_file_with_unknown_entries_still_loads(tmp_path):
     assert room.mapping("Media") == {"Next track": "fast_wave", "Previous track": "slow_wave",
                                      "Play / pause": "push"}
     assert set(GESTURES) >= set(room.mapping("Media").values())
+
+
+@pytest.mark.parametrize("content, reason", [
+    ("{not json", "not valid JSON"),
+    ("[]", "does not hold a list of rooms"),
+    ('{"rooms": {"name": "Lab"}}', "does not hold a list of rooms"),
+    (b"\xff\xfe\x00", "could not be read"),
+])
+def test_an_unreadable_rooms_file_is_kept_aside_and_the_app_starts_empty(tmp_path, content, reason):
+    path = tmp_path / "rooms.json"
+    (path.write_bytes if isinstance(content, bytes) else path.write_text)(content)
+    store = RoomStore(path, now=datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc))
+    assert store.rooms == []
+    assert reason in store.problem and "rooms.json.broken-20261210T120000Z" in store.problem
+    backup = tmp_path / "rooms.json.broken-20261210T120000Z"
+    assert backup.read_bytes() == path.read_bytes()   # the original is kept
+    store.add("Lab")                                   # and the app goes on working
+    assert RoomStore(path).names() == ["Lab"] and RoomStore(path).problem == ""
+
+
+def test_bad_room_entries_are_skipped_and_the_others_kept(tmp_path):
+    path = tmp_path / "rooms.json"
+    path.write_text(json.dumps({"rooms": [
+        {"name": "Kitchen", "mode": "Document"}, {"mode": "Media"}, {"name": "  "}, {"name": 5},
+        "Lab", {"name": "kitchen"}, {"name": "Office"}]}), encoding="utf-8")
+    store = RoomStore(path)
+    assert store.names() == ["Kitchen", "Office"]
+    assert store.problem.count("A saved room was skipped") == 4
+    assert "A second room named 'kitchen' was skipped" in store.problem
+    assert list(tmp_path.glob("rooms.json.broken-*"))
+
+
+def test_invalid_values_of_a_room_fall_back_to_the_defaults(tmp_path):
+    path = tmp_path / "rooms.json"
+    path.write_text(json.dumps({"rooms": [{"name": "Den", "mode": "Games", "gesture_set": "Mine", "mappings": {
+        "Presentation": {"Next slide": "circle"},                          # unknown gesture
+        "Document": {"Next step": "slow_wave"},                            # slow wave used twice
+        "Media": "push", "created_utc": 7}}]}), encoding="utf-8")
+    store = RoomStore(path)
+    room = store.get("Den")
+    assert room.mode == "Presentation" and room.gesture_set == "Standard"
+    for mode in MODES:
+        assert room.mapping(mode) == DEFAULT_MAPPING[mode]
+    for word in ("unknown mode 'Games'", "unknown gesture set", "Presentation mapping",
+                 "Document mapping", "Media mapping"):
+        assert word in store.problem
+    assert room.command_for("push") == "Next slide"   # opening and listening work
+
+
+def test_a_valid_file_gives_no_problem_and_no_backup(tmp_path):
+    path = tmp_path / "rooms.json"
+    store = RoomStore(path)
+    store.add("Lab").assign("Next slide", "fast_wave")
+    store.save()
+    again = RoomStore(path)
+    assert again.problem == "" and not list(tmp_path.glob("rooms.json.broken-*"))
+    assert again.get("Lab").mapping()["Next slide"] == "fast_wave"
+
+
+def test_an_unknown_room_name_raises_a_key_error(tmp_path):
+    with pytest.raises(KeyError, match="no room named 'Attic'"):
+        RoomStore(tmp_path / "rooms.json").get("Attic")
+
+
+def test_the_simulated_devices_connect_one_by_one():
+    devices = SimulatedDevices()
+    assert not devices.all_connected()
+    devices.connect("rx1")
+    assert devices.connected == {"rx1": True, "rx2": False} and not devices.all_connected()
+    devices.connect("rx2")
+    assert devices.all_connected()

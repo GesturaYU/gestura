@@ -21,6 +21,13 @@ With `src` on the Python path (`PYTHONPATH=src` on macOS and Linux, `set PYTHONP
 Windows). The saved rooms are kept in the user's application data folder (`rooms.json`), not in
 the repository; `--rooms <file>.json` uses another file, for example for a demonstration.
 
+**A damaged rooms file** does not stop the application. A file that is not valid JSON or does
+not hold a list of rooms is read as empty; a room without a name, or a second room with the same
+name, is skipped; an unknown mode becomes Presentation, and a mode whose mapping has an unknown
+gesture or one gesture on two commands goes back to its default mapping. In each of these cases
+the original file is copied next to it as `rooms.json.broken-<UTC time>` and the Rooms screen
+says what happened.
+
 ## Screens and the happy-path steps they serve
 
 Each screen shows its steps at the bottom.
@@ -29,7 +36,7 @@ Each screen shows its steps at the bottom.
 |---|---|---|---|
 | Rooms | The saved rooms, each "Ready" with its mode and gesture set; "Set up new room" and "Open". | HP-M1, HP-E1 | FR-07, FR-10 |
 | Set up new room | Where to place the two devices (on either side of the area where the user stands), whether each is connected, and the room name. Next saves the room. | HP-M1, HP-M2 | FR-08, FR-09 |
-| Mode and gestures | The mode (Presentation, Document, Media) and the gesture of each command, starting from the default mapping. A gesture already used by another command of the mode is refused, with a "Swap" button. Start begins listening. | HP-M3, HP-E1, HP-Z1, HP-Z2 | FR-10 to FR-15 |
+| Mode and gestures | Whether both devices are connected (UC3, which UC4 includes when a saved room is opened); Start is enabled only when they are. The mode (Presentation, Document, Media) and the gesture of each command, starting from the default mapping. A gesture already used by another command of the mode is refused, with a "Swap" button. Start begins listening. | HP-M3, HP-E1, HP-Z1, HP-Z2 | FR-11 to FR-14, UC3 |
 | Listening (room name) | The "Listening" indicator, what the commands control (slide, recipe step or track), the last recognized gesture and its command, "Pause listening" / "Start listening". | HP-M3 to HP-M6, HP-E2 to HP-E5, HP-Z2 to HP-Z4 | FR-15 to FR-17, FR-29 |
 
 Default mapping (SoW, Happy Paths): Presentation push = Next slide, slow wave = Previous slide;
@@ -45,19 +52,23 @@ two commands exchange their gestures, and no gesture triggers two commands.
 
 | Part | In the prototype | Later |
 |---|---|---|
-| Device connection | "Prototype: connect" buttons | The host reader's receiver check (GES-69) |
+| Device connection | "Prototype: connect" buttons (`SimulatedDevices`) | The host reader's receiver check (GES-69) |
 | Recognizer | "Prototype: simulate" buttons for push, slow wave and fast wave | The real-time service (runtime/) with a trained model |
-| Controlled application | A text: slide number, recipe step or track | Key presses to the active application (pynput, FR-28) |
+| Controlled application | A text: slide number, recipe step or track (`SimulatedTarget`) | Key presses to the active application (pynput, FR-28) |
 
 The rules (rooms, modes, mapping, pause, gesture without a command) are in `model.py`, which has
-no Qt code; the real application keeps them and replaces only the simulated parts.
+no Qt code; the real application keeps them and replaces only the simulated parts. The simulated
+device connection and target are in `simulated.py` and are passed into the window
+(`SetupWindow(rooms_path, devices=..., target=...)`), so the switch is made where the window is
+created, not in the screens.
 The later-stage steps (calibration, personal gestures: HP-M2a to HP-M2c, HP-E1a to HP-E1d,
 HP-Z0a, HP-Z0b) are not part of this prototype.
 
 ## Files
 
-- `model.py`: rooms and their JSON file, modes, default mapping, mapping changes (FR-13,
-  FR-14), listening (FR-15 to FR-17, FR-29), and the simulated devices and target.
+- `model.py`: rooms and their JSON file (with the checks for a damaged file), modes, default
+  mapping, mapping changes (FR-13, FR-14), listening (FR-15 to FR-17, FR-29).
+- `simulated.py`: the simulated device connection and controlled application.
 - `window.py`: the four screens.
 - `__main__.py`: `python -m gestura.app.setup`.
 - Tests: `tests/app_setup/test_setup_model.py` (rules, without Qt) and

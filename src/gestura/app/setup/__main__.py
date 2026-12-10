@@ -14,6 +14,8 @@ import sys
 def default_rooms_path():
     from PySide6.QtCore import QStandardPaths
     folder = QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)
+    if not folder:  # Qt found no application data folder: use one in the home folder, not the working folder
+        folder = os.path.join(os.path.expanduser("~"), ".gestura-setup")
     return os.path.join(folder, "rooms.json")
 
 

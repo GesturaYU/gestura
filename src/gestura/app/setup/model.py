@@ -3,14 +3,15 @@
 This module has no Qt code, so the rules of the happy paths can be tested without a screen and
 reused by the real application later. Trace: SoW F2.2 to F2.5, UC1 to UC9, FR-07 to FR-17.
 
-What the prototype simulates: the receiver connection (`SimulatedDevices`), the recognizer
-(the window's "Simulate gesture" buttons) and the controlled application (`SimulatedTarget`).
-The real-time service (runtime/) replaces them later; the rules below stay the same.
+What the prototype simulates (simulated.py and the window's "Prototype" buttons): the receiver
+connection, the recognizer and the controlled application. The real-time service (runtime/)
+replaces them later; the rules below stay the same.
 """
 from __future__ import annotations
 
 import json
 import os
+import shutil
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional
@@ -98,29 +99,108 @@ class Room:
 
     @classmethod
     def from_dict(cls, d):
-        mappings = {m: dict(DEFAULT_MAPPING[m]) for m in MODES}
-        for m, mapping in (d.get("mappings") or {}).items():
-            if m in mappings:
-                mappings[m].update({c: g for c, g in mapping.items() if c in COMMANDS[m]})
-        return cls(d["name"], d.get("mode", "Presentation"), d.get("gesture_set", GESTURE_SET),
-                   mappings, d.get("created_utc", ""))
+        return cls.parse(d)[0]
+
+    @classmethod
+    def parse(cls, d):
+        """A room from its saved form, and the values that were replaced because they were invalid.
+
+        The file may have been edited by hand or written by another version. A room without a usable
+        name raises ValueError (the store skips it). An unknown mode becomes Presentation, commands
+        this version does not know are left out, and a mode whose mapping has an unknown gesture or
+        one gesture on two commands (FR-14) goes back to its default mapping (FR-12), so opening
+        the room always works.
+        """
+        if not isinstance(d, dict):
+            raise ValueError("a room is not an object")
+        name = d.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("a room has no name")
+        name = name.strip()
+        fixed = []
+        mode = d.get("mode", "Presentation")
+        if mode not in MODES:
+            fixed.append(f"{name}: unknown mode {mode!r}, Presentation is used")
+            mode = "Presentation"
+        if d.get("gesture_set", GESTURE_SET) != GESTURE_SET:
+            fixed.append(f"{name}: unknown gesture set, {GESTURE_SET} is used")
+        saved = d.get("mappings")
+        if not isinstance(saved, dict):
+            if saved is not None:
+                fixed.append(f"{name}: the mappings are unreadable, the defaults are used")
+            saved = {}
+        mappings = {}
+        for m in MODES:
+            mapping = dict(DEFAULT_MAPPING[m])
+            given = saved.get(m, {})
+            if isinstance(given, dict):  # commands this version does not know are left out
+                mapping.update({c: g for c, g in given.items() if c in COMMANDS[m]})
+            if (not isinstance(given, dict) or any(g not in GESTURES for g in mapping.values())
+                    or len(set(mapping.values())) != len(mapping)):
+                fixed.append(f"{name}: the {m} mapping is invalid, the default is used")
+                mapping = dict(DEFAULT_MAPPING[m])
+            mappings[m] = mapping
+        created = d.get("created_utc", "")
+        return cls(name, mode, GESTURE_SET, mappings, created if isinstance(created, str) else ""), fixed
 
 
 class RoomStore:
-    """The saved rooms, kept in one JSON file on the user's computer (FR-07, FR-09)."""
+    """The saved rooms, kept in one JSON file on the user's computer (FR-07, FR-09).
 
-    def __init__(self, path):
+    A file that cannot be read in full does not stop the application: it is copied next to the
+    original as `rooms.json.broken-<UTC time>`, the rooms that can be read are kept, and `problem`
+    says what happened so the Rooms screen can show it.
+    """
+
+    def __init__(self, path, now=None):
         self.path = os.fspath(path)
         self.rooms = []
+        self.problem = ""
         if os.path.exists(self.path):
+            self._load(now or datetime.now(timezone.utc))
+
+    def _load(self, now):
+        notes = []
+        try:
             with open(self.path, encoding="utf-8") as f:
-                self.rooms = [Room.from_dict(d) for d in json.load(f).get("rooms", [])]
+                data = json.load(f)
+            if not isinstance(data, dict) or not isinstance(data.get("rooms", []), list):
+                raise ValueError("it does not hold a list of rooms")
+            entries = data.get("rooms", [])
+        except (OSError, ValueError) as e:  # JSONDecodeError and UnicodeDecodeError are ValueErrors
+            reason = "it is not valid JSON" if isinstance(e, json.JSONDecodeError) else str(e)
+            notes.append(f"The rooms file could not be read ({reason}).")
+            entries = []
+        names = set()
+        for d in entries:
+            try:
+                room, fixed = Room.parse(d)
+            except ValueError as e:
+                notes.append(f"A saved room was skipped: {e}.")
+                continue
+            if room.name.casefold() in names:
+                notes.append(f"A second room named {room.name!r} was skipped.")
+                continue
+            names.add(room.name.casefold())
+            self.rooms.append(room)
+            notes.extend(f"{text}." for text in fixed)
+        if notes:
+            backup = f"{self.path}.broken-{now.strftime('%Y%m%dT%H%M%SZ')}"
+            try:
+                shutil.copyfile(self.path, backup)
+                kept = f"The original file was kept as {os.path.normpath(backup)}."
+            except OSError:
+                kept = "The original file could not be copied."
+            self.problem = " ".join(notes + [kept])
 
     def names(self):
         return [r.name for r in self.rooms]
 
     def get(self, name):
-        return next(r for r in self.rooms if r.name == name)
+        for room in self.rooms:
+            if room.name == name:
+                return room
+        raise KeyError(f"no room named {name!r}")
 
     def add(self, name, now=None):
         """Save a new room and add it to the list (FR-09)."""
@@ -143,55 +223,6 @@ class RoomStore:
         with open(tmp, "w", encoding="utf-8", newline="\n") as f:
             json.dump({"rooms": [r.to_dict() for r in self.rooms]}, f, indent=1)
         os.replace(tmp, self.path)
-
-
-class SimulatedDevices:
-    """Receiver connection for the prototype: each device connects when the user clicks it."""
-
-    def __init__(self, connected=()):
-        self.connected = {rid: rid in connected for rid in RECEIVER_IDS}
-
-    def connect(self, rid):
-        self.connected[rid] = True
-
-    def all_connected(self):
-        return all(self.connected.values())
-
-
-class SimulatedTarget:
-    """What the commands control in the prototype: slides, recipe steps or music (HP end states)."""
-
-    def __init__(self):
-        self.slide, self.slides = 1, 12
-        self.step, self.steps = 4, 9
-        self.recipe = ("Croissant recipe", ["Mix the dough", "Rest the dough", "Roll out the dough",
-                                            "Fold in the butter", "Fold again", "Chill",
-                                            "Cut the triangles", "Proof", "Bake"])
-        self.track, self.tracks, self.playing = 1, 8, True
-
-    def apply(self, command):
-        if command == "Next slide":
-            self.slide = min(self.slide + 1, self.slides)
-        elif command == "Previous slide":
-            self.slide = max(self.slide - 1, 1)
-        elif command == "Next step":
-            self.step = min(self.step + 1, self.steps)
-        elif command == "Previous step":
-            self.step = max(self.step - 1, 1)
-        elif command == "Next track":
-            self.track = self.track % self.tracks + 1
-        elif command == "Previous track":
-            self.track = (self.track - 2) % self.tracks + 1
-        elif command == "Play / pause":
-            self.playing = not self.playing
-
-    def describe(self, mode):
-        if mode == "Presentation":
-            return f"Slide {self.slide} of {self.slides}"
-        if mode == "Document":
-            title, steps = self.recipe
-            return f"{title}, step {self.step} of {self.steps}: {steps[self.step - 1]}"
-        return f"Track {self.track} of {self.tracks}, {'playing' if self.playing else 'paused'}"
 
 
 @dataclass

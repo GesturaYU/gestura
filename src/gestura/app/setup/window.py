@@ -3,12 +3,13 @@
 Four screens in one window, each linked to the happy-path steps it serves (shown at the bottom
 of the screen and in README.md):
 
-    Rooms         FR-07, FR-10       HP-M1, HP-E1
-    Placement     FR-08, FR-09       HP-M1, HP-M2
-    Mode          FR-11 to FR-14     HP-M3, HP-E1, HP-Z1, HP-Z2
-    Listening     FR-15 to FR-17     HP-M3 to HP-M6, HP-E2 to HP-E5, HP-Z2 to HP-Z4
+    Rooms         FR-07, FR-10              HP-M1, HP-E1
+    Placement     FR-08, FR-09              HP-M1, HP-M2
+    Mode          FR-11 to FR-14 (and UC3)  HP-M3, HP-E1, HP-Z1, HP-Z2
+    Listening     FR-15 to FR-17, FR-29     HP-M3 to HP-M6, HP-E2 to HP-E5, HP-Z2 to HP-Z4
 
-The rules are in model.py; this module only shows them.
+The rules are in model.py; this module only shows them. The device connection and the controlled
+application are passed in (simulated.py in the prototype), so the real ones can replace them.
 """
 from __future__ import annotations
 
@@ -19,7 +20,8 @@ from PySide6.QtWidgets import (QButtonGroup, QComboBox, QFormLayout, QHBoxLayout
                                QRadioButton, QStackedWidget, QVBoxLayout, QWidget)
 
 from gestura.app.setup.model import (COMMANDS, GESTURE_NAMES, GESTURES, MODES, RECEIVER_IDS, Listening,
-                                     MappingError, RoomStore, SimulatedDevices, SimulatedTarget)
+                                     MappingError, RoomStore)
+from gestura.app.setup.simulated import SimulatedDevices, SimulatedTarget
 
 TITLE_FONT = QFont()
 TITLE_FONT.setPointSize(16)
@@ -60,6 +62,10 @@ class RoomsScreen(Screen):
         self.app = app
         self.list = QListWidget()
         self.empty = QLabel("No rooms yet. Set up the room you are in.")
+        self.warning = QLabel(app.store.problem)  # a rooms file that could not be read in full
+        self.warning.setStyleSheet("color: #b00020;")
+        self.warning.setWordWrap(True)
+        self.warning.setVisible(bool(app.store.problem))
         self.new_button = QPushButton("Set up new room")
         self.open_button = QPushButton("Open")
         self.open_button.setEnabled(False)
@@ -67,6 +73,7 @@ class RoomsScreen(Screen):
         buttons.addWidget(self.new_button)
         buttons.addStretch(1)
         buttons.addWidget(self.open_button)
+        self.body.addWidget(self.warning)
         self.body.addWidget(self.empty)
         self.body.addWidget(self.list, 1)
         self.body.addLayout(buttons)
@@ -126,7 +133,7 @@ class PlacementScreen(Screen):
     def __init__(self, app):
         super().__init__("Set up new room", "Happy-path steps: HP-M1, HP-M2  |  FR-08, FR-09")
         self.app = app
-        self.devices = SimulatedDevices()
+        self.devices = app.devices
         self.body.addWidget(QLabel("Place the two devices on either side of the area where you "
                                    "will stand, at about table height, facing each other."))
         self.drawing = PlacementDrawing(self.devices)
@@ -161,7 +168,6 @@ class PlacementScreen(Screen):
         self.name.textChanged.connect(self._update)
 
     def reset(self):
-        self.devices.connected = {rid: False for rid in RECEIVER_IDS}
         self.name.clear()
         self.error.clear()
         self._update()
@@ -186,15 +192,30 @@ class PlacementScreen(Screen):
 
 
 class ModeScreen(Screen):
-    """FR-11: choose the mode. FR-12 to FR-14: see and change the mapping of the mode."""
+    """FR-11: choose the mode. FR-12 to FR-14: see and change the mapping of the mode.
+
+    UC3 (included in UC4, opening a saved room): the connection of both devices is shown here
+    too, and listening starts only when both are connected.
+    """
 
     def __init__(self, app):
         super().__init__("Mode and gestures",
-                         "Happy-path steps: HP-M3, HP-E1, HP-Z1, HP-Z2  |  FR-10 to FR-15")
+                         "Happy-path steps: HP-M3, HP-E1, HP-Z1, HP-Z2  |  FR-11 to FR-14, UC3")
         self.app = app
         self.room = None
         self.room_label = QLabel("")
         self.body.addWidget(self.room_label)
+        devices_row = QHBoxLayout()  # UC3
+        self.devices_label = QLabel("")
+        devices_row.addWidget(self.devices_label)
+        self.connect_buttons = {}
+        for rid in RECEIVER_IDS:
+            b = QPushButton(f"Prototype: connect Device {rid[-1]}")
+            b.clicked.connect(lambda _=False, r=rid: self._connect(r))
+            self.connect_buttons[rid] = b
+            devices_row.addWidget(b)
+        devices_row.addStretch(1)
+        self.body.addLayout(devices_row)
         mode_row = QHBoxLayout()
         self.mode_group = QButtonGroup(self)
         self.mode_buttons = {}
@@ -239,6 +260,22 @@ class ModeScreen(Screen):
         self.room_label.setText(f"{room.name}: ready, {room.mode} mode, {room.gesture_set} gestures")
         self.mode_buttons[room.mode].setChecked(True)
         self._show_mapping()
+        self._show_devices()
+
+    def _connect(self, rid):
+        self.app.devices.connect(rid)
+        self._show_devices()
+
+    def _show_devices(self):
+        devices = self.app.devices
+        states = [f"Device {rid[-1]} {'connected' if devices.connected[rid] else 'not connected'}"
+                  for rid in RECEIVER_IDS]
+        ready = devices.all_connected()
+        self.devices_label.setText(", ".join(states) + ("" if ready else ". Connect both to start."))
+        self.devices_label.setStyleSheet("" if ready else "color: #b00020;")
+        for rid, b in self.connect_buttons.items():
+            b.setVisible(not devices.connected[rid])
+        self.start.setEnabled(ready)
 
     def _set_mode(self, mode):
         if self.room is None or self.room.mode == mode and self.combos:
@@ -312,7 +349,7 @@ class ListeningScreen(Screen):
                                       "HP-Z2 to HP-Z4  |  FR-15 to FR-17, FR-29")
         self.app = app
         self.listening = None
-        self.target = SimulatedTarget()
+        self.target = app.target
         self.indicator = QLabel("")
         self.indicator.setFont(TITLE_FONT)
         self.body.addWidget(self.indicator)
@@ -380,11 +417,15 @@ class ListeningScreen(Screen):
 
 
 class SetupWindow(QMainWindow):
-    def __init__(self, rooms_path):
+    """The four screens. `devices` and `target` default to the simulated ones (simulated.py)."""
+
+    def __init__(self, rooms_path, devices=None, target=None):
         super().__init__()
         self.setWindowTitle("Gestura setup (prototype)")
         self.resize(640, 480)
         self.store = RoomStore(rooms_path)
+        self.devices = devices if devices is not None else SimulatedDevices()
+        self.target = target if target is not None else SimulatedTarget()
         self.stack = QStackedWidget()
         self.rooms = RoomsScreen(self)
         self.placement = PlacementScreen(self)
