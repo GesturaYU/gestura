@@ -2,7 +2,7 @@
 
 **Jira:** GES-74; decisions before real collection: GES-81 (Section 8). Uses the session contract docs/csi-session-contract-v1.md (schema 1.1.0).
 
-This protocol defines how recorded sessions are divided for evaluation so that no information from test sessions reaches training. It is agreed before real data collection starts. Implementing the split code (UC22) is later work.
+This protocol defines how recorded sessions are divided for evaluation so that no information from test sessions reaches training. It is agreed before real data collection starts. GES-86 implements the split code (UC22) for the held-out participant split and checks 1, 2 and 5 of Section 5; the rest is later work (Section 7).
 
 **Sources:**
 
@@ -126,7 +126,7 @@ The split code must run these checks for every fold before any result is reporte
 
 ## 7. Later work
 
-- Implementing the split code (UC22) and the leakage check of Section 5 is later work, outside GES-74.
+- Implementing the split code (UC22) and the leakage check of Section 5 is outside GES-74. GES-86 implements the held-out participant split (Section 2.2) and checks 1, 2 and 5 of Section 5 ([src/gestura/evaluation/](../src/gestura/evaluation/README.md)). The held-out day and held-out room splits and checks 3, 4, 6 and 7 remain later work.
 - Model performance is not reported in GES-74.
 
 ## 8. Decisions before real collection (GES-81)
@@ -146,6 +146,7 @@ These decisions were made in Sprint 5 (30 Nov–13 Dec 2026), before the first r
 Both rooms have `room_role: dataset`. The story owners choose the room code, the date and the participant from the private lists (contract Section 4). No 10-minute `continuous_no_gesture` recording is made in Sprint 5, because the recording flow does not support it yet ([collection README](../src/gestura/app/collection/README.md), "Not yet included").
 
 - **What the Sprint 5 result means.** With one participant per room, the held-out participant comparison has two folds, and each fold also changes the room. Its result checks the pipeline from recording to report; it is not a measurement against the targets of Section 2.
+- **No validation in Sprint 5.** The training side of each fold has one participant, so the validation set is empty (Section 3). Models are trained without validation and no model selection is made; the settings are fixed in advance (decided 8–9 Dec).
 
 ## Open questions
 
