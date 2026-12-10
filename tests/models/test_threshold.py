@@ -423,3 +423,27 @@ def test_the_fit_records_which_windows_chose_the_thresholds():
 def test_before_fit_nothing_is_recorded():
     rec = ThresholdRecognizer(rate_hz=RATE_HZ)
     assert rec.selected_on_ is None and rec.val_macro_f1_ is None and rec.fit_macro_f1_ is None
+
+
+# Each window is recognized on its own, from all its receivers.
+
+@pytest.mark.parametrize("counts", [
+    {"push": 2, "slow_wave": 12}, {"no_gesture": 12, "fast_wave": 2, "push": 1}])
+def test_the_other_windows_of_the_batch_do_not_change_a_prediction(counts):
+    # Statistics of the test batch must not be used: that would leak across test windows.
+    rec = fitted(np.random.default_rng(80))
+    x_test, _ = make_set(0, np.random.default_rng(81), counts=counts)
+    alone = [rec.predict(x_test[i:i + 1])[0] for i in range(len(x_test))]
+    assert rec.predict(x_test).tolist() == alone
+
+
+def test_motion_seen_by_only_one_receiver_counts_whichever_receiver_it_is():
+    still, _ = make_set(0, np.random.default_rng(82), 52, counts={"no_gesture": 6})
+    waves, _ = make_set(0, np.random.default_rng(83), 52, counts={"fast_wave": 6})
+    both_still = window_features(np.stack([still, still], axis=1), RATE_HZ)
+    first = window_features(np.stack([waves, still], axis=1), RATE_HZ)
+    second = window_features(np.stack([still, waves], axis=1), RATE_HZ)
+    for a, b in zip(first, second):
+        np.testing.assert_allclose(a, b)
+    assert np.all(second[2] > 2 * both_still[2])
+    assert np.all((second[1] > 2.5) & (second[1] < 3.8))
