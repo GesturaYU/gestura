@@ -13,8 +13,9 @@ import pytest
 
 pytest.importorskip("torch", reason="torch not installed; install requirements-models.txt")
 
+from gestura.models import cnn  # noqa: E402
 from gestura.models.cnn import CnnRecognizer  # noqa: E402
-from gestura.models.fixed import (FIXED_SETTINGS, MANTIS_REVISION, MODELS,  # noqa: E402
+from gestura.models.fixed import (FIXED_SETTINGS, MANTIS_REVISION, MAX_SEED, MODELS,  # noqa: E402
                                   make_recognizer)
 from gestura.models.mantis import MantisRecognizer  # noqa: E402
 from gestura.models.threshold import CLASS_LABELS, ThresholdRecognizer  # noqa: E402
@@ -137,6 +138,25 @@ def test_weights_given_to_another_model_are_refused(tmp_path):
     for model in ("threshold", "cnn"):
         with pytest.raises(ValueError, match="mantis_weights"):
             make_recognizer(model, RATE_HZ, mantis_weights=folder)
+
+
+def test_the_seed_limit_is_that_of_the_networks():
+    assert MAX_SEED == cnn.MAX_SEED
+
+
+def test_every_model_gets_the_given_rate(tmp_path):
+    folder = _weights_folder(tmp_path)
+    for model in MODELS:
+        kwargs = {"mantis_weights": folder} if model == "mantis" else {}
+        assert make_recognizer(model, 40.0, **kwargs).rate_hz == 40.0, model
+
+
+def test_the_given_device_reaches_the_networks(tmp_path):
+    # "cuda" is only stored here: the network is built at fit.
+    folder = _weights_folder(tmp_path)
+    for model, kwargs in (("cnn", {}), ("mantis", {"mantis_weights": folder})):
+        rec = make_recognizer(model, RATE_HZ, device="cuda", **kwargs)
+        assert rec.settings["device"] == "cuda", model
 
 
 def test_the_device_can_be_chosen_for_the_networks_only():

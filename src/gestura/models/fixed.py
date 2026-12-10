@@ -37,12 +37,15 @@ FIXED_SETTINGS = {
                "per_packet_gain": False},
 }
 
+# The seed limit of models.cnn, repeated here because importing that module needs torch and
+# the threshold model must work without it.
+MAX_SEED = 2**63 - 1
+
 _NETWORKS = ("cnn", "mantis")
 
 
 def _check_seed(seed):
     # The same rule as the CNN and Mantis recognizers, so the threshold rule refuses alike.
-    from gestura.models.cnn import MAX_SEED
     import numpy as np
     if (isinstance(seed, bool) or not isinstance(seed, (int, np.integer))
             or not 0 <= seed <= MAX_SEED):
