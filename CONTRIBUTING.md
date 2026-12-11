@@ -36,6 +36,15 @@ Notes on PyTorch:
 
 Package versions of new dependencies are pinned. `pandas` stays below 3.0 because `mantis-tsfm` 1.1.0 requires `pandas<3.0`.
 
+## Continuous integration
+
+Every pull request to `main` runs the tests with GitHub Actions ([`.github/workflows/tests.yml`](.github/workflows/tests.yml)): `python -m pytest -rs` with Python 3.13 on Linux, Windows and macOS. The result appears in the checks of the pull request, and the workflow can also be started by hand from the Actions tab.
+
+- The workflow installs `requirements.txt` only. On Linux it also installs the Qt system libraries, and Qt runs without a display (`QT_QPA_PLATFORM=offscreen`).
+- No test needs a real receiver: the reader and recording tests use fake serial ports. A test that needs a specific operating system is skipped with a reason, not failed (`pytest.mark.skipif(..., reason=...)`), for example the pseudo-terminal test on Windows and the drive-letter tests on Linux and macOS. `-rs` prints these reasons in the log.
+- `requirements-models.txt` (torch, mantis-tsfm) is not installed in CI. Tests that need these packages must skip when they are missing, for example with `pytest.importorskip("torch")`, and the pull request description states where they were run.
+- Fix a failing run before you request a review.
+
 ## Workflow: GitHub Flow
 
 - `main` always works. Nobody pushes to it directly; the ruleset on `main` rejects direct pushes.
@@ -78,6 +87,7 @@ The Jira key in branch names, commits and pull request titles links the work to 
 
 - The title starts with the Jira key, like a commit message: `GES-12: Add recording script`.
 - The description says what changed, why, and what the reviewer should check.
+- The tests must pass in CI (see Continuous integration) before merging.
 - At least one approval from another team member is required before merging. You cannot approve your own pull request.
 - Review comments and answers stay on the pull request, not in chat, so the discussion stays with the code.
 - In Jira, move the issue to In Progress when you start, to In Review when the pull request is opened, and to Done after it is merged.
