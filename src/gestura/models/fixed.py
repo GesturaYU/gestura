@@ -18,12 +18,15 @@ downloaded here.
 from __future__ import annotations
 
 import copy
+import hashlib
 from pathlib import Path
 
 MODELS = ("threshold", "cnn", "mantis")
 
 # Revision of paris-noah/Mantis-8M on the Hugging Face hub that the settings were chosen with.
 MANTIS_REVISION = "bc7d5ab40c02133386a28e2c127f35c17c86901d"
+# SHA-256 of model.safetensors in that revision: the identity of the weights themselves.
+MANTIS_SHA256 = "d5077b60438c477a627feeef0e7365588bdb351eaa5b5bcfb0b3d5fc5804f8c8"
 
 FIXED_SETTINGS = {
     "threshold": {"per_packet_gain": False},
@@ -54,12 +57,22 @@ def _check_seed(seed):
 
 def _check_mantis_revision(folder):
     """Refuse a hub snapshot of another revision; a copied folder has no revision to check
-    (the fit records the SHA-256 of the weights file)."""
+    (_check_mantis_file checks the weights themselves)."""
     from gestura.models.mantis import _revision
     revision = _revision(folder)
     if revision not in ("unknown", MANTIS_REVISION):
         raise ValueError(f"mantis_weights {folder} is revision {revision}; the Sprint 5 "
                          f"settings use revision {MANTIS_REVISION}")
+
+
+def _check_mantis_file(folder):
+    """Refuse weights that are not the agreed file, whatever the folder is called."""
+    from gestura.models.mantis import PRETRAINED_FILE
+    path = folder / PRETRAINED_FILE
+    found = hashlib.sha256(path.read_bytes()).hexdigest()
+    if found != MANTIS_SHA256:
+        raise ValueError(f"{path} has SHA-256 {found}; the Sprint 5 settings use the file of "
+                         f"revision {MANTIS_REVISION}, SHA-256 {MANTIS_SHA256}")
 
 
 def make_recognizer(model, rate_hz, seed=0, *, mantis_weights=None, device="cpu"):
@@ -92,5 +105,6 @@ def make_recognizer(model, rate_hz, seed=0, *, mantis_weights=None, device="cpu"
                          "fixed setting)")
     _check_mantis_revision(Path(mantis_weights))
     from gestura.models.mantis import MantisRecognizer
-    return MantisRecognizer(rate_hz, seed=seed, weights=mantis_weights, device=device,
-                            **settings)
+    rec = MantisRecognizer(rate_hz, seed=seed, weights=mantis_weights, device=device, **settings)
+    _check_mantis_file(Path(mantis_weights))  # after the recognizer checked that it exists
+    return rec

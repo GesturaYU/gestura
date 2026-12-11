@@ -5,15 +5,16 @@ Fixed Model Settings). make_recognizer gives every model the same call for the G
 these tests pin the values to that page so that a change of a recognizer default cannot change
 the Sprint 5 models without a failing test.
 """
+import hashlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-pytest.importorskip("torch", reason="torch not installed; install requirements-models.txt")
+torch = pytest.importorskip("torch", reason="torch not installed; install requirements-models.txt")
 
-from gestura.models import cnn  # noqa: E402
+from gestura.models import cnn, fixed  # noqa: E402
 from gestura.models.cnn import CnnRecognizer  # noqa: E402
 from gestura.models.fixed import (FIXED_SETTINGS, MANTIS_REVISION, MAX_SEED, MODELS,  # noqa: E402
                                   make_recognizer)
@@ -24,6 +25,14 @@ from gestura.processing.synthetic import make_synthetic_session  # noqa: E402
 
 RATE_HZ = 50.0
 REVISION = "bc7d5ab40c02133386a28e2c127f35c17c86901d"
+WEIGHTS_SHA256 = "d5077b60438c477a627feeef0e7365588bdb351eaa5b5bcfb0b3d5fc5804f8c8"
+PINNED_SHA256 = fixed.MANTIS_SHA256  # read before the fixture below replaces it
+
+
+@pytest.fixture(autouse=True)
+def _accept_the_test_weights(monkeypatch):
+    """The test folders hold an empty weights file; its hash takes the place of the real one."""
+    monkeypatch.setattr(fixed, "MANTIS_SHA256", hashlib.sha256(b"").hexdigest())
 
 
 def _weights_folder(root, revision=REVISION):
@@ -53,6 +62,7 @@ def test_the_mantis_settings_are_those_of_the_settings_page():
         "mode": "frozen", "n_channels": 8, "C": 10.0, "num_threads": 1,
         "per_packet_gain": False}
     assert MANTIS_REVISION == REVISION
+    assert PINNED_SHA256 == WEIGHTS_SHA256
 
 
 def test_the_threshold_settings_are_those_of_the_settings_page():
@@ -125,12 +135,26 @@ def test_mantis_weights_of_another_revision_are_refused(tmp_path):
 
 
 def test_mantis_weights_outside_a_hub_snapshot_are_accepted(tmp_path):
-    # A copied folder has no revision in its path; the fit records the SHA-256 of the file.
+    # A copied folder has no revision in its path; its file is still checked by SHA-256.
     folder = tmp_path / "Mantis-8M"
     folder.mkdir()
     (folder / "model.safetensors").write_bytes(b"")
     rec = make_recognizer("mantis", RATE_HZ, mantis_weights=folder)
     assert Path(rec.settings["weights"]) == folder
+
+
+@pytest.mark.parametrize("name", [f"snapshots/{REVISION}", "Mantis-8M"])
+def test_other_weights_are_refused_whatever_the_folder_is_called(name, tmp_path):
+    folder = tmp_path / name
+    folder.mkdir(parents=True)
+    (folder / "model.safetensors").write_bytes(b"other weights")
+    with pytest.raises(ValueError, match="SHA-256"):
+        make_recognizer("mantis", RATE_HZ, mantis_weights=folder)
+
+
+def test_a_weights_folder_that_does_not_exist_is_named_in_the_error(tmp_path):
+    with pytest.raises(ValueError, match="does not exist"):
+        make_recognizer("mantis", RATE_HZ, mantis_weights=tmp_path / "missing")
 
 
 def test_weights_given_to_another_model_are_refused(tmp_path):
@@ -151,8 +175,9 @@ def test_every_model_gets_the_given_rate(tmp_path):
         assert make_recognizer(model, 40.0, **kwargs).rate_hz == 40.0, model
 
 
-def test_the_given_device_reaches_the_networks(tmp_path):
-    # "cuda" is only stored here: the network is built at fit.
+def test_the_given_device_reaches_the_networks(tmp_path, monkeypatch):
+    # The recognizers refuse "cuda" on a machine without it; here nothing runs on the device.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     folder = _weights_folder(tmp_path)
     for model, kwargs in (("cnn", {}), ("mantis", {"mantis_weights": folder})):
         rec = make_recognizer(model, RATE_HZ, device="cuda", **kwargs)
