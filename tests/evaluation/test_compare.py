@@ -1,38 +1,12 @@
 """GES-90: the comparison runner, on synthetic sessions with fake recognizers (no torch, no
 gestura.models)."""
-import json
-import os
-import sys
-import types
-from datetime import datetime, timezone
-
 import pytest
 
-from gestura.app.collection.session_files import write_session_json
+from compare_fakes import (NO_SKIPS, Fake, add_session, constant_answer, install_fixed, lookup,
+                           perfect_answer)
 from gestura.evaluation.compare import (DEFAULT_SEEDS, NOTE_NO_REFERENCE, Comparison, compare)
 from gestura.evaluation.splits import CheckFailure
-from gestura.processing import SKIP_REASONS, load_windows
-from gestura.processing.synthetic import make_synthetic_session
-
-NO_SKIPS = {reason: 0 for reason in SKIP_REASONS}
-
-
-def add_session(root, participant, day, recorder=None, **kwargs):
-    """A synthetic session of `participant` on 1 + `day` December. Self-recorded unless
-    `recorder` is given, in which case the recorder was in the room (the synthetic writer
-    always writes P1 recorded by P2, so session.json is changed as in test_splits.py). Each
-    day gets its own CSI seed, so no two sessions have identical windows."""
-    folder = make_synthetic_session(
-        root, start_utc=datetime(2026, 12, 1 + day, 9, tzinfo=timezone.utc), seed=day, **kwargs)
-    path = os.path.join(folder, "session.json")
-    with open(path, encoding="utf-8") as f:
-        meta = json.load(f)
-    meta["participant_code"] = participant
-    meta["recorder_code"] = recorder or participant
-    meta["recorder_in_room"] = recorder is not None
-    meta["other_people_count"] = 1 if recorder else 0
-    write_session_json(path, meta)
-    return meta["session_id"]
+from gestura.processing import load_windows
 
 
 @pytest.fixture(scope="module")
@@ -41,38 +15,6 @@ def two(tmp_path_factory):
     root = tmp_path_factory.mktemp("two")
     ids = {"P1": add_session(root, "P1", 0), "P2": add_session(root, "P2", 1)}
     return str(root), ids, load_windows(str(root))
-
-
-class Fake:
-    """A recognizer that answers with `answer(X)` and records what it was given."""
-
-    def __init__(self, answer, log=None):
-        self.answer, self.log = answer, log if log is not None else []
-
-    def fit(self, X, labels):
-        self.log.append(("fit", X.copy(), list(labels)))
-        return self
-
-    def predict(self, X):
-        self.log.append(("predict", X.copy()))
-        return self.answer(X)
-
-
-def lookup(windows):
-    """The true label and session of every window, keyed by its bytes."""
-    table = {x.tobytes(): (str(label), str(sid))
-             for x, label, sid in zip(windows.X, windows.class_label, windows.session_id)}
-    assert len(table) == len(windows)  # every window can be told apart
-    return table
-
-
-def perfect_answer(windows):
-    table = lookup(windows)
-    return lambda X: [table[x.tobytes()][0] for x in X]
-
-
-def constant_answer(X):
-    return ["no_gesture"] * len(X)
 
 
 def test_perfect_fake_gives_macro_f1_one_and_a_diagonal_matrix(two):
@@ -181,18 +123,7 @@ def test_difference_is_model_minus_threshold_and_mantis_gets_the_weights(two):
 
 @pytest.fixture
 def fixed_module(monkeypatch):
-    """A stand-in for gestura.models.fixed (not on main yet, and it needs torch for the CNN):
-    its make_recognizer records every call and returns a constant fake."""
-    made = []
-
-    def make_recognizer(model, rate_hz, seed=0, *, mantis_weights=None):
-        made.append((model, seed, mantis_weights))
-        return Fake(constant_answer)
-
-    module = types.ModuleType("gestura.models.fixed")
-    module.make_recognizer = make_recognizer
-    monkeypatch.setitem(sys.modules, "gestura.models.fixed", module)
-    return made
+    return install_fixed(monkeypatch)
 
 
 def test_default_make_without_mantis_weights_stops_before_any_session_is_loaded(

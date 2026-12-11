@@ -125,7 +125,7 @@ repository, because the session ids and codes of real sessions stay in the priva
   session in a classification split), 6 (one `schema_version`) and 7 (everything fitted records
   its `session_id`s). The split already leaves `final_demo` and `continuous_no_gesture` sessions
   out, but checks 3 and 4 do not yet verify it.
-- The metrics and confidence intervals of Section 6.
+- The confidence intervals of Section 6.
 
 ## Tests
 
@@ -137,3 +137,140 @@ python -m pytest tests/evaluation
 collection tool's writers: reading the metadata and its errors; the folds for five participants,
 the Sprint 5 case and the recorder rule; leaking folds built by hand, each rejected with its
 check number; accepted trials and their counts; and the command line.
+
+# Recognizer comparison (GES-90)
+
+`compare.py` runs the recognizers on the same held-out participant folds and scores them;
+`report.py` turns the result into JSON and a Markdown summary; `metrics.py` holds the metrics.
+They implement the metric definition of Section 6 of
+[`docs/evaluation-splits-v1.md`](../../../docs/evaluation-splits-v1.md) for the held-out
+participant comparison (Section 2.2).
+
+## What is compared
+
+- **Recognizers:** the threshold reference (`threshold`), the CNN trained from scratch (`cnn`)
+  and Mantis (`mantis`), each with the settings fixed in advance on the Confluence page "Sprint 5
+  Fixed Model Settings" (`gestura.models.fixed.make_recognizer`). The CNN runs with seeds 0–4;
+  the threshold rule and Mantis run once (seed 0).
+- **Folds:** the held-out participant folds of `splits.py`. A fold gives a result only if it
+  passes leakage checks 1, 2 and 5 twice: on the accepted trials before any window is made, and
+  on the trials of the windows actually used (`window_trials`). Otherwise it is kept as rejected
+  with its failures. A fold with no training or no test windows is rejected as not usable
+  (check 0).
+- **Windows:** `gestura.processing.load_windows` with `WindowConfig` defaults and no
+  `Normalizer`. Each recognizer is fitted on the training windows of the fold only and predicts
+  the same test windows, in window order.
+- **No validation:** Sprint 5 has no validation sessions and no model selection. A fold with
+  validation sessions stops the run with `NotImplementedError`: model selection on validation
+  (FR-25) is Sprint 6 work.
+
+## Metrics
+
+| Metric | Definition |
+|---|---|
+| Unit | One window per trial (the GES-87 default). Classes always in the order `push`, `slow_wave`, `fast_wave`, `no_gesture` (`CLASS_LABELS`). |
+| Confusion matrix | 4×4 counts; rows are the true class, columns the predicted class. |
+| Precision, recall, F1 | Per class, from the confusion matrix, with `zero_division=0`. |
+| Macro-F1 | The unweighted mean of the per-class F1 over all four classes (NFR-01). A class with no true and no predicted window counts as 0. |
+| Lowest per-class F1 | Reported with its class (NFR-02); not claimed as met. |
+| Seeds | For the CNN, the mean and the sample standard deviation (ddof=1) of the macro-F1 over the seeds, and the confusion matrices of all seeds added up. |
+| Difference (NFR-03) | Macro-F1 of a recognizer minus that of the threshold reference, per fold, on the same test windows; the seed mean for the CNN. Left out with a note when the threshold is not run. |
+
+The main result is **per fold**, because how folds are combined is open question 5.
+
+Each fold also reports the windows of its test sessions that `gestura.processing` left out, per
+reason (`failed_trial`, `short_cue`, `missing_ids`, `warm_up`, `sender_restart`, `no_packets`),
+and the test windows used per class.
+
+## Per-session table
+
+For each model, the macro-F1 of every test session over all folds (the seed mean for the CNN,
+with its SD), and the lowest, the highest and the spread (highest minus lowest) with the session
+ids of the lowest and highest. On a tie, the session id that sorts first is named. With one
+participant per room (Sprint 5), a participant's result also includes the difference between
+rooms; the report says so.
+
+## Pooled confusion matrix
+
+For each model, the confusion matrices of all folds (and all seeds) added up. It is an
+**overview only, not the official result**: pooling the test predictions of all folds is one of
+the options of open question 5, which is decided in Sprint 6. For the CNN the counts are windows
+× seeds.
+
+## Command line
+
+From the repository root, with `src` on the Python path (as for `splits.py`):
+
+```
+python -m gestura.evaluation.compare "<private folder>\Gestura CSI Recordings" --dataset-version <name> --mantis-weights "<folder of the Mantis-8M weights>"
+python -m gestura.evaluation.compare "<private folder>\Gestura CSI Recordings" --dataset-version <name> --models threshold,cnn --out "<private folder>\comparison.json"
+```
+
+| Option | Meaning |
+|---|---|
+| `--dataset-version` | Required: the name of the dataset version the result is computed on. |
+| `--models` | Comma-separated, from `threshold`, `cnn`, `mantis`; default all three. |
+| `--mantis-weights` | Folder of the pre-trained Mantis-8M weights; required when `mantis` is run. |
+| `--out` | Writes the full result as JSON. Refused inside the repository, because the session ids of real sessions stay in the private folder. |
+
+The CNN and Mantis need `requirements-models.txt` (torch).
+
+It prints a Markdown summary for pasting into a Confluence page: the versions, the notes, the
+metric definition, per fold the macro-F1 of each model (seed mean and SD), the lowest per-class
+F1, the difference from the threshold, the per-class F1 (seed mean) and the confusion matrices,
+then the per-session table with the spread, the pooled matrices and the rejected folds.
+
+The JSON holds `dataset_version`, `code_commit` (as in `splits.py`, with `-dirty` for
+uncommitted changes), the settings page, the `schema_version` values of the sessions, the models
+and seeds, the installed versions of numpy and scikit-learn (and of torch and mantis-tsfm when
+installed), the metric definition and, per fold: the held-out code, the training and test
+session ids, per model the macro-F1 (mean, SD, number of seeds), precision, recall, F1, lowest
+per-class F1 and confusion matrix of every seed, the summed confusion matrix and the macro-F1
+per test session; the NFR-03 differences, the skipped windows per reason and the test windows
+per class. It also holds the rejected folds with their failures, the per-session table, the
+pooled matrices with their label, and the notes.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Every fold gave a result. |
+| 1 | A fold was rejected, no fold gave a result, or a fold has validation sessions (FR-25). |
+| 2 | No session under the path; a session cannot be loaded; `mantis` without `--mantis-weights`; or an invalid option (`--dataset-version` missing, an unknown model, `--out` inside the repository). |
+
+## Notes written with every result
+
+- Sprint 5 has no validation and no model selection: model selection on validation (FR-25)
+  moves to Sprint 6.
+- The settings of every recognizer were fixed in advance (Confluence page "Sprint 5 Fixed Model
+  Settings").
+- The result checks the pipeline from recording to report; it is not a measurement against
+  NFR-01 or NFR-02 (protocol Section 8).
+- With one participant per room, each held-out participant fold also changes the room: a fold
+  result and a per-session result include the room difference as well as the participant
+  difference.
+- Later work: confidence intervals (FR-32), the held-out day and held-out room comparisons, and
+  how folds are combined (open question 5).
+
+## Later work
+
+- Confidence intervals from resampling complete test sessions (FR-32, NFR-01) and of the paired
+  difference (NFR-03).
+- The held-out day and held-out room comparisons, once their splits exist.
+- How folds are combined into one value per comparison (open question 5).
+- Model selection on validation sessions (FR-25, Sprint 6).
+
+## Tests
+
+```
+python -m pytest tests/evaluation
+```
+
+They run without torch and without `gestura.models`, on synthetic sessions
+(`gestura.processing.synthetic`) with fake recognizers (`tests/evaluation/compare_fakes.py`):
+
+- `test_metrics.py`: the metrics on small hand-computed examples.
+- `test_compare.py`: the runner: perfect and constant fakes, training only on training windows,
+  the CNN seeds, the NFR-03 difference, skipped windows, rejected folds, the FR-25 stop and the
+  Mantis weights check.
+- `test_report.py`: the JSON and the summary, the per-session table and spread, the pooled
+  matrix label, the fixed notes, the library versions without torch, and the command line with
+  its exit codes.

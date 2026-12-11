@@ -20,9 +20,21 @@ result checks the pipeline; it is not a measurement against the targets of Secti
     from gestura.evaluation.compare import compare
     result = compare("<private folder>/Gestura CSI Recordings",
                      mantis_weights="<folder of the Mantis-8M weights>")
+
+    python -m gestura.evaluation.compare <dataset root> --dataset-version <name>
+        [--models threshold,cnn,mantis] [--mantis-weights <folder>] [--out <file.json>]
+
+Prints a Markdown summary (gestura.evaluation.report); --out writes the full result as JSON and
+must be outside the repository, because the session ids of real sessions stay in the private
+folder. Exit code 0: every fold gave a result; 1: a fold was rejected, no fold gave a result,
+or a fold has validation sessions (FR-25); 2: no session under the path, a session cannot be
+loaded, or mantis is run without --mantis-weights.
 """
 from __future__ import annotations
 
+import argparse
+import json
+import os
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -30,8 +42,9 @@ from dataclasses import dataclass
 import numpy as np
 
 from gestura.app.collection.session_files import CLASS_LABELS
-from gestura.evaluation import metrics, splits
-from gestura.processing import SKIP_REASONS, load_windows
+from gestura.evaluation import metrics, report, splits
+from gestura.processing import SKIP_REASONS, load_windows, session_dirs
+from gestura.processing.__main__ import REPO_ROOT, _inside
 
 MODELS = ("threshold", "cnn", "mantis")
 REFERENCE = "threshold"
@@ -118,12 +131,13 @@ class RejectedFold:
 @dataclass(frozen=True)
 class Comparison:
     """The comparison on one dataset: a result per passed fold, the rejected folds, the
-    models and seeds run, and notes."""
+    models and seeds run, notes, and the schema_version values of the sessions."""
     folds: tuple
     rejected: tuple
     models: tuple
     seeds: dict
     notes: tuple = ()
+    schema_versions: tuple = ()
 
 
 def _scores(y_true, y_pred) -> Scores:
@@ -254,4 +268,63 @@ def compare(root, make: Callable | None = None, models: Sequence[str] = MODELS,
             test_windows={label: labels.get(label, 0) for label in CLASS_LABELS},
         ))
     return Comparison(folds=tuple(results), rejected=tuple(rejected), models=models,
-                      seeds=seeds, notes=notes)
+                      seeds=seeds, notes=notes,
+                      schema_versions=tuple(sorted({s.schema_version for s in sessions})))
+
+
+# -- command line ---------------------------------------------------------------------------
+def _models(text):
+    models = tuple(m.strip() for m in text.split(",") if m.strip())
+    unknown = [m for m in models if m not in MODELS]
+    if not models or unknown or len(set(models)) != len(models):
+        raise argparse.ArgumentTypeError(
+            f"expected a comma-separated list of distinct models from {', '.join(MODELS)}, "
+            f"got {text!r}")
+    return models
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("root", help="the dataset root (or a sessions folder)")
+    p.add_argument("--dataset-version", required=True,
+                   help="name of the dataset version the result is computed on")
+    p.add_argument("--models", type=_models, default=MODELS,
+                   help=f"comma-separated, default {','.join(MODELS)}")
+    p.add_argument("--mantis-weights", help="folder of the pre-trained Mantis-8M weights")
+    p.add_argument("--out", help=".json file outside the repository")
+    args = p.parse_args(argv)
+    if not args.dataset_version.strip():
+        p.error("--dataset-version is empty")
+    if args.out and _inside(args.out, REPO_ROOT):
+        p.error("--out is inside the repository; session ids of real sessions stay in private "
+                "storage")
+    if "mantis" in args.models and args.mantis_weights is None:
+        print(MANTIS_WEIGHTS_ERROR)
+        return 2
+    if not os.path.isdir(args.root) or not session_dirs(args.root):
+        print(f"no session found under {args.root}")
+        return 2
+    try:
+        splits.load_session_infos(args.root)  # session.json and trials.csv only, before training
+    except (ValueError, FileNotFoundError) as err:
+        print(f"cannot load the sessions: {err}")
+        return 2
+
+    try:
+        result = compare(args.root, models=args.models, mantis_weights=args.mantis_weights)
+    except NotImplementedError as err:
+        print(err)
+        return 1
+    data = report.report_dict(result, args.dataset_version)
+    print(report.summary_markdown(data), end="")
+    if args.out:
+        with open(args.out, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        print(f"\nsaved {args.out}")
+    return 0 if result.folds and not result.rejected else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
