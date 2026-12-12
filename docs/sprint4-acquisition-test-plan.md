@@ -1,6 +1,7 @@
 # Sprint 4 acquisition test plan and results
 
 Jira: GES-75. Sprint 4 (16-29 November 2026). Contract: [`csi-session-contract-v1.md`](csi-session-contract-v1.md) (1.0.0).
+Continued for Sprint 5 in [`sprint5-test-plan.md`](sprint5-test-plan.md) (GES-91), which also updates the open items below.
 
 This plan lists the repeatable checks for the parts of the acquisition pipeline built in Sprint 4:
 the ESP32-S3 firmware (GES-68), the USB host reader (GES-69), packet rate and loss (GES-70), the
