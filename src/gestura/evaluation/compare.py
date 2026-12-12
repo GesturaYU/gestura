@@ -1,10 +1,13 @@
 """Run the recognizers on the held-out participant folds and score them (GES-90).
 
 Implements the comparison of docs/evaluation-splits-v1.md for the held-out participant split
-(Section 2.2): the folds come from gestura.evaluation.splits and pass leakage checks 1, 2 and 5
-(Section 5) twice, on the accepted trials before any window is made and on the trials of the
-windows actually used, before any recognizer is trained. A fold that fails gives no result
-and is kept with its failures.
+(Section 2.2) on a named dataset version (GES-85, FR-30): gestura.dataset.version.load_version
+first checks the files of the version against versions/<name>.json and gives its session
+folders; sessions under the root that are not in the version are not used. The folds come
+from gestura.evaluation.splits and pass leakage checks 1, 2 and 5 (Section 5) twice, on the
+accepted trials before any window is made and on the trials of the windows actually used,
+before any recognizer is trained. A fold that fails gives no result and is kept with its
+failures.
 
 Sprint 5 settings (Section 8 and the Confluence page "Sprint 5 Fixed Model Settings"): the
 windows use WindowConfig defaults and no Normalizer; the recognizers have fixed settings
@@ -18,17 +21,18 @@ combined is open question 5, and confidence intervals (FR-32) are later work. In
 result checks the pipeline; it is not a measurement against the targets of Section 2.
 
     from gestura.evaluation.compare import compare
-    result = compare("<private folder>/Gestura CSI Recordings",
+    result = compare("<private folder>/Gestura CSI Recordings", "csi-v1",
                      mantis_weights="<folder of the Mantis-8M weights>")
 
-    python -m gestura.evaluation.compare <dataset root> --dataset-version <name>
+    python -m gestura.evaluation.compare <dataset root> --dataset-version <version name>
         [--models threshold,cnn,mantis] [--mantis-weights <folder>] [--out <file.json>]
 
 Prints a Markdown summary (gestura.evaluation.report); --out writes the full result as JSON and
 must be outside the repository, because the session ids of real sessions stay in the private
 folder. Exit code 0: every fold gave a result; 1: a fold was rejected, no fold gave a result,
-or a fold has validation sessions (FR-25); 2: no session under the path, a session cannot be
-loaded, or mantis is run without --mantis-weights.
+or a fold has validation sessions (FR-25); 2: no session under the path, the dataset version
+does not match the files (VersionError), a session cannot be loaded, or mantis is run without
+--mantis-weights.
 """
 from __future__ import annotations
 
@@ -58,6 +62,10 @@ VALIDATION_ERROR = ("fold {held_out} has validation sessions {ids}: model select
 MANTIS_WEIGHTS_ERROR = ("mantis needs the folder of the pre-trained Mantis-8M weights: set "
                         "mantis_weights (--mantis-weights on the command line), or leave "
                         "mantis out of the models")
+
+
+class SessionLoadError(ValueError):
+    """A session of the dataset version cannot be read (session.json or trials.csv)."""
 
 
 @dataclass(frozen=True)
@@ -131,13 +139,16 @@ class RejectedFold:
 @dataclass(frozen=True)
 class Comparison:
     """The comparison on one dataset: a result per passed fold, the rejected folds, the
-    models and seeds run, notes, and the schema_version values of the sessions."""
+    models and seeds run, notes, the schema_version values of the sessions, and the dataset
+    version with its content_sha256 (GES-85; protocol Section 6, "Versions")."""
     folds: tuple
     rejected: tuple
     models: tuple
     seeds: dict
     notes: tuple = ()
     schema_versions: tuple = ()
+    dataset_version: str = ""
+    content_sha256: str = ""
 
 
 def _scores(y_true, y_pred) -> Scores:
@@ -201,9 +212,15 @@ def _skipped(windows, test_ids):
     return {reason: counts.get(reason, 0) for reason in SKIP_REASONS}
 
 
-def compare(root, make: Callable | None = None, models: Sequence[str] = MODELS,
-            seeds: Mapping[str, Sequence[int]] | None = None, mantis_weights=None) -> Comparison:
-    """Run `models` on every held-out participant fold of the sessions under `root`.
+def compare(root, dataset_version: str, make: Callable | None = None,
+            models: Sequence[str] = MODELS, seeds: Mapping[str, Sequence[int]] | None = None,
+            mantis_weights=None) -> Comparison:
+    """Run `models` on every held-out participant fold of the sessions of `dataset_version`.
+
+    The sessions come from gestura.dataset.version.load_version(root, dataset_version), which
+    checks their files against the version first and raises VersionError if a file differs,
+    is missing or is extra; only the sessions of the version are used, also when the root holds
+    others. It is imported here, so that this module works before GES-85 is on main.
 
     make(model, rate_hz, seed[, mantis_weights=...]) returns a new, unfitted recognizer with
     fit(X, labels) and predict(X); mantis_weights is passed for "mantis" only. By default it is
@@ -212,6 +229,8 @@ def compare(root, make: Callable | None = None, models: Sequence[str] = MODELS,
 
     Raises ValueError if "mantis" is among the models with the default make and no
     mantis_weights, before any session is loaded; a `make` passed in decides for itself.
+    Raises VersionError (from gestura.dataset.version) and SessionLoadError before any window
+    is made or any model is trained.
     Raises NotImplementedError if a fold that passed the checks has validation sessions
     (FR-25, Sprint 6), before any window is made or any model is trained.
     """
@@ -224,7 +243,13 @@ def compare(root, make: Callable | None = None, models: Sequence[str] = MODELS,
             raise ValueError(MANTIS_WEIGHTS_ERROR)
         from gestura.models.fixed import make_recognizer as make
 
-    sessions = splits.load_session_infos(root)
+    from gestura.dataset.version import load_version, read_version
+    paths = load_version(root, dataset_version)
+    content_sha256 = read_version(root, dataset_version)["content_sha256"]
+    try:
+        sessions = [splits.load_session_info(p) for p in paths]
+    except (ValueError, FileNotFoundError) as err:
+        raise SessionLoadError(str(err)) from err
     folds = splits.held_out_participant_folds(sessions)
     passed, rejected = splits.checked_folds(folds, sessions)
     rejected = [RejectedFold(fold, tuple(failures)) for fold, failures in rejected]
@@ -236,7 +261,8 @@ def compare(root, make: Callable | None = None, models: Sequence[str] = MODELS,
     notes = () if REFERENCE in models else (NOTE_NO_REFERENCE,)
     results = []
     if passed:
-        windows = load_windows([root])  # WindowConfig defaults, no Normalizer (Sprint 5)
+        windows = load_windows(paths)  # the version's sessions only; WindowConfig defaults,
+                                       # no Normalizer (Sprint 5)
     for fold in passed:
         sides = {"train": windows.of_sessions(fold.train_ids),
                  "validation": windows.of_sessions(fold.validation_ids),
@@ -269,7 +295,8 @@ def compare(root, make: Callable | None = None, models: Sequence[str] = MODELS,
         ))
     return Comparison(folds=tuple(results), rejected=tuple(rejected), models=models,
                       seeds=seeds, notes=notes,
-                      schema_versions=tuple(sorted({s.schema_version for s in sessions})))
+                      schema_versions=tuple(sorted({s.schema_version for s in sessions})),
+                      dataset_version=dataset_version, content_sha256=content_sha256)
 
 
 # -- command line ---------------------------------------------------------------------------
@@ -288,7 +315,7 @@ def main(argv=None):
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("root", help="the dataset root (or a sessions folder)")
     p.add_argument("--dataset-version", required=True,
-                   help="name of the dataset version the result is computed on")
+                   help="name of the dataset version (versions/<name>.json under the root)")
     p.add_argument("--models", type=_models, default=MODELS,
                    help=f"comma-separated, default {','.join(MODELS)}")
     p.add_argument("--mantis-weights", help="folder of the pre-trained Mantis-8M weights")
@@ -305,18 +332,21 @@ def main(argv=None):
     if not os.path.isdir(args.root) or not session_dirs(args.root):
         print(f"no session found under {args.root}")
         return 2
-    try:
-        splits.load_session_infos(args.root)  # session.json and trials.csv only, before training
-    except (ValueError, FileNotFoundError) as err:
-        print(f"cannot load the sessions: {err}")
-        return 2
+    from gestura.dataset.version import VersionError
 
     try:
-        result = compare(args.root, models=args.models, mantis_weights=args.mantis_weights)
+        result = compare(args.root, args.dataset_version, models=args.models,
+                         mantis_weights=args.mantis_weights)
+    except VersionError as err:  # raised before any window is made or model trained
+        print(f"dataset version {args.dataset_version}: {err}")
+        return 2
+    except SessionLoadError as err:
+        print(f"cannot load the sessions: {err}")
+        return 2
     except NotImplementedError as err:
         print(err)
         return 1
-    data = report.report_dict(result, args.dataset_version)
+    data = report.report_dict(result)
     print(report.summary_markdown(data), end="")
     if args.out:
         with open(args.out, "w", encoding="utf-8", newline="\n") as f:

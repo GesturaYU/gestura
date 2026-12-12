@@ -1,13 +1,13 @@
 """GES-90: the comparison report and the command line, on synthetic sessions with fake
-recognizers (no torch, no gestura.models)."""
+recognizers and stand-ins for gestura.dataset.version and gestura.models.fixed (no torch)."""
 import json
 import os
 from importlib import metadata
 
 import pytest
 
-from compare_fakes import (Fake, add_session, constant_answer, install_fixed, lookup,
-                           perfect_answer, session_json_path)
+from compare_fakes import (Fake, add_session, constant_answer, install_fixed, install_version,
+                           lookup, perfect_answer, session_json_path, version_sha256)
 from gestura.evaluation import report, splits
 from gestura.evaluation.compare import NOTE_NO_REFERENCE, compare, main
 from gestura.evaluation.report import (FIXED_NOTES, POOLED_LABEL, SETTINGS_PAGE, library_versions,
@@ -17,6 +17,14 @@ from gestura.processing import load_windows
 from gestura.processing.__main__ import REPO_ROOT
 
 LABELS = ["push", "slow_wave", "fast_wave", "no_gesture"]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def dataset_versions():
+    """The stand-in gestura.dataset.version: a version holds every session under the root,
+    unless a test installs its own."""
+    with pytest.MonkeyPatch.context() as mp:
+        yield install_version(mp)
 
 
 @pytest.fixture(scope="module")
@@ -47,7 +55,7 @@ def fake_make(answers):
 @pytest.fixture(scope="module")
 def result(two):
     root, _, answers = two
-    return compare(root, make=fake_make(answers), models=("threshold", "cnn"))
+    return compare(root, "csi-test", make=fake_make(answers), models=("threshold", "cnn"))
 
 
 @pytest.fixture
@@ -60,9 +68,10 @@ def test_report_dict_holds_the_versions_and_the_fold_scores(two, result, commit)
     root, ids, _ = two
     with open(session_json_path(root, ids["P1"]), encoding="utf-8") as f:
         schema_version = json.load(f)["schema_version"]
-    data = report_dict(result, "synthetic-v1")
+    data = report_dict(result)
     json.dumps(data)  # JSON-ready
-    assert data["dataset_version"] == "synthetic-v1"
+    assert data["dataset_version"] == "csi-test"
+    assert data["content_sha256"] == version_sha256("csi-test")
     assert data["code_commit"] == "abc123-dirty"
     assert data["settings_page"] == SETTINGS_PAGE == "Sprint 5 Fixed Model Settings"
     assert data["schema_versions"] == [schema_version]
@@ -133,7 +142,7 @@ def test_fixed_notes_are_always_written(result, commit):
                  "Section 8", "also changes the room", "FR-32", "held-out day",
                  "held-out room", "open question 5"):
         assert text in joined
-    data = report_dict(result, "synthetic-v1")
+    data = report_dict(result)
     assert data["notes"] == list(FIXED_NOTES)
     summary = summary_markdown(data)
     assert all(note in summary for note in FIXED_NOTES)
@@ -141,14 +150,9 @@ def test_fixed_notes_are_always_written(result, commit):
 
 def test_comparison_notes_follow_the_fixed_notes(two, commit):
     root, _, answers = two
-    data = report_dict(compare(root, make=fake_make(answers), models=("cnn",)), "v")
+    data = report_dict(compare(root, "csi-test", make=fake_make(answers), models=("cnn",)))
     assert data["notes"] == list(FIXED_NOTES) + [NOTE_NO_REFERENCE]
     assert all(f["differences"] == {} for f in data["folds"])
-
-
-def test_dataset_version_is_required(result):
-    with pytest.raises(ValueError, match="dataset_version"):
-        report_dict(result, "")
 
 
 def test_library_versions_without_torch(monkeypatch):
@@ -170,10 +174,12 @@ def test_library_versions_without_torch(monkeypatch):
 
 def test_summary_has_the_same_tables(two, result, commit):
     _, ids, _ = two
-    summary = summary_markdown(report_dict(result, "synthetic-v1"))
+    summary = summary_markdown(report_dict(result))
     summary.encode("ascii")  # pastes and prints anywhere
     for text in ("# Recognizer comparison, held-out participant (GES-90)",
-                 "- Dataset version: synthetic-v1", "- Code commit: abc123-dirty",
+                 "- Dataset version: csi-test",
+                 f"- Content SHA-256: {version_sha256('csi-test')}",
+                 "- Code commit: abc123-dirty",
                  "- Models and seeds: threshold 0; cnn 0, 1, 2, 3, 4",
                  "## Fold: P1 held out", "## Fold: P2 held out",
                  f"- Test sessions: {ids['P1']}",
@@ -202,9 +208,9 @@ def recorded(tmp_path_factory):
 
 
 def test_rejected_folds_and_skipped_windows_in_the_report(recorded, commit):
-    result = compare(recorded, make=lambda model, rate_hz, seed: Fake(constant_answer),
+    result = compare(recorded, "csi-test", make=lambda model, rate_hz, seed: Fake(constant_answer),
                      models=("threshold",))
-    data = report_dict(result, "v")
+    data = report_dict(result)
     (rejected,) = data["rejected"]
     assert rejected["held_out"] == "P2"
     assert rejected["failures"] == [{"check": 0,
@@ -230,6 +236,8 @@ def test_command_line_prints_the_summary_and_writes_the_json(two, tmp_path, monk
     assert f"saved {out}" in printed
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["dataset_version"] == "synthetic-v1"
+    assert data["content_sha256"] == version_sha256("synthetic-v1")
+    assert f"- Content SHA-256: {version_sha256('synthetic-v1')}" in printed
     assert data["models"] == ["threshold", "mantis"]
     assert data["folds"][1]["differences"] == pytest.approx({"mantis": 0.0})
 
@@ -254,6 +262,20 @@ def test_command_line_exit_2_without_mantis_weights(two, monkeypatch, capsys):
     made = install_fixed(monkeypatch)
     assert main([root, "--dataset-version", "v"]) == 2
     assert "--mantis-weights" in capsys.readouterr().out
+    assert made == []
+
+
+def test_command_line_exit_2_when_the_version_does_not_match_the_files(two, monkeypatch,
+                                                                      capsys):
+    root, _, _ = two
+    made = install_fixed(monkeypatch)
+    install_version(monkeypatch, error="version csi-v1 does not match the files:\n"
+                                       "  sessions/x/trials.csv: changed (SHA-256 differs)")
+    assert main([root, "--dataset-version", "csi-v1", "--models", "threshold"]) == 2
+    printed = capsys.readouterr().out
+    assert printed.startswith("dataset version csi-v1: version csi-v1 does not match the files")
+    assert "sessions/x/trials.csv: changed (SHA-256 differs)" in printed
+    assert "# Recognizer comparison" not in printed
     assert made == []
 
 

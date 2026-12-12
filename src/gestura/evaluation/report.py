@@ -1,9 +1,9 @@
 """Report of the recognizer comparison (GES-90): JSON-ready dict and Markdown summary.
 
 Turns a gestura.evaluation.compare.Comparison into what docs/evaluation-splits-v1.md, Section 6
-asks to report with each result: the metric definition, the sessions, the versions (dataset,
-schema_version, code commit, libraries) and, per fold, the scores of every model. It adds two
-views over all folds:
+asks to report with each result: the metric definition, the sessions, the versions (the
+dataset version and its content_sha256 (GES-85), schema_version, code commit, libraries) and,
+per fold, the scores of every model. It adds two views over all folds:
 
 - the per-test-session table: the macro-F1 of every test session (the seed mean for a model
   with several seeds), with the lowest, the highest and the spread between them;
@@ -138,14 +138,13 @@ def pooled_confusion(comparison):
     return {"label": POOLED_LABEL, "models": matrices}
 
 
-def report_dict(comparison, dataset_version):
+def report_dict(comparison):
     """The whole comparison as a JSON-ready dict (Section 6)."""
-    if not dataset_version:
-        raise ValueError("dataset_version is required")
     return {
         "issue": "GES-90",
         "comparison": splits.HELD_OUT_PARTICIPANT,
-        "dataset_version": dataset_version,
+        "dataset_version": comparison.dataset_version,
+        "content_sha256": comparison.content_sha256,
         "code_commit": splits.code_commit(),
         "settings_page": SETTINGS_PAGE,
         "schema_versions": list(comparison.schema_versions),
@@ -188,6 +187,7 @@ def summary_markdown(report):
     """A Markdown summary of report_dict(...), for pasting into a Confluence page."""
     out = ["# Recognizer comparison, held-out participant (GES-90)", "",
            f"- Dataset version: {report['dataset_version']}",
+           f"- Content SHA-256: {report['content_sha256']}",
            f"- Code commit: {report['code_commit']}",
            f"- Settings: Confluence page \"{report['settings_page']}\"",
            f"- schema_version: {', '.join(report['schema_versions']) or '-'}",

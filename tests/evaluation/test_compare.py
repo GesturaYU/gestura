@@ -1,12 +1,25 @@
-"""GES-90: the comparison runner, on synthetic sessions with fake recognizers (no torch, no
-gestura.models)."""
+"""GES-90: the comparison runner, on synthetic sessions with fake recognizers and stand-ins
+for gestura.dataset.version and gestura.models.fixed (no torch)."""
+import json
+import os
+
 import pytest
 
-from compare_fakes import (NO_SKIPS, Fake, add_session, constant_answer, install_fixed, lookup,
-                           perfect_answer)
-from gestura.evaluation.compare import (DEFAULT_SEEDS, NOTE_NO_REFERENCE, Comparison, compare)
+from compare_fakes import (NO_SKIPS, Fake, add_session, constant_answer, install_fixed,
+                           install_version, lookup, perfect_answer, session_json_path,
+                           version_sha256)
+from gestura.evaluation.compare import (DEFAULT_SEEDS, NOTE_NO_REFERENCE, Comparison,
+                                        SessionLoadError, compare)
 from gestura.evaluation.splits import CheckFailure
 from gestura.processing import load_windows
+
+
+@pytest.fixture(scope="module", autouse=True)
+def dataset_versions():
+    """The stand-in gestura.dataset.version: a version holds every session under the root,
+    unless a test installs its own."""
+    with pytest.MonkeyPatch.context() as mp:
+        yield install_version(mp)
 
 
 @pytest.fixture(scope="module")
@@ -20,7 +33,7 @@ def two(tmp_path_factory):
 def test_perfect_fake_gives_macro_f1_one_and_a_diagonal_matrix(two):
     root, ids, windows = two
     answer = perfect_answer(windows)
-    result = compare(root, make=lambda model, rate_hz, seed: Fake(answer),
+    result = compare(root, "csi-test", make=lambda model, rate_hz, seed: Fake(answer),
                      models=("threshold",))
     assert isinstance(result, Comparison)
     assert result.rejected == ()
@@ -39,7 +52,7 @@ def test_perfect_fake_gives_macro_f1_one_and_a_diagonal_matrix(two):
 
 def test_constant_fake_gives_the_hand_computed_macro_f1(two):
     root, _, _ = two
-    result = compare(root, make=lambda model, rate_hz, seed: Fake(constant_answer),
+    result = compare(root, "csi-test", make=lambda model, rate_hz, seed: Fake(constant_answer),
                      models=("threshold",))
     for fold in result.folds:
         (seed,) = fold.models["threshold"].seeds
@@ -62,7 +75,7 @@ def test_fit_sees_only_training_windows_and_predict_only_test_windows(two):
         calls.append((model, rate_hz, seed))
         return Fake(constant_answer, log)
 
-    result = compare(root, make=make, models=("threshold",))
+    result = compare(root, "csi-test", make=make, models=("threshold",))
     assert calls == [("threshold", windows.rate_hz, 0)] * 2
     for fold, (fit, predict) in zip(result.folds, zip(log[0::2], log[1::2])):
         assert fit[0] == "fit" and predict[0] == "predict"
@@ -82,7 +95,7 @@ def test_seed_dependent_fake_gives_five_seed_summaries_and_a_summed_matrix(two):
     def make(model, rate_hz, seed):
         return Fake(perfect if seed % 2 == 0 else constant_answer)
 
-    result = compare(root, make=make, models=("cnn",))
+    result = compare(root, "csi-test", make=make, models=("cnn",))
     assert result.seeds == {"cnn": (0, 1, 2, 3, 4)}
     for fold in result.folds:
         model = fold.models["cnn"]
@@ -111,7 +124,7 @@ def test_difference_is_model_minus_threshold_and_mantis_gets_the_weights(two):
         calls.append((model, seed, kwargs))
         return Fake(constant_answer if model == "threshold" else perfect)
 
-    result = compare(root, make=make, mantis_weights="weights-folder")
+    result = compare(root, "csi-test", make=make, mantis_weights="weights-folder")
     assert result.notes == ()
     for fold in result.folds:
         assert fold.models["threshold"].macro_f1.mean == pytest.approx(0.1)
@@ -130,24 +143,33 @@ def test_default_make_without_mantis_weights_stops_before_any_session_is_loaded(
         tmp_path, fixed_module):
     missing = str(tmp_path / "no such dataset")  # loading it would fail differently
     with pytest.raises(ValueError, match="mantis_weights.*--mantis-weights"):
-        compare(missing)
+        compare(missing, "csi-test")
     with pytest.raises(ValueError, match="mantis_weights"):
-        compare(missing, models=("threshold", "mantis"))
+        compare(missing, "csi-test", models=("threshold", "mantis"))
     assert fixed_module == []
+
+
+def test_mantis_weights_are_checked_before_the_dataset_version(tmp_path, monkeypatch,
+                                                               fixed_module):
+    version = install_version(monkeypatch)
+    with pytest.raises(ValueError, match="mantis_weights"):
+        compare(str(tmp_path), "csi-test")
+    assert version.calls == []
 
 
 def test_default_make_gets_the_mantis_weights_and_needs_none_without_mantis(two, fixed_module):
     root, _, _ = two
-    compare(root, models=("threshold", "mantis"), mantis_weights="weights-folder")
+    compare(root, "csi-test", models=("threshold", "mantis"), mantis_weights="weights-folder")
     assert fixed_module == [("threshold", 0, None), ("mantis", 0, "weights-folder")] * 2
     fixed_module.clear()
-    compare(root, models=("threshold",))
+    compare(root, "csi-test", models=("threshold",))
     assert fixed_module == [("threshold", 0, None)] * 2
 
 
 def test_a_fake_make_does_not_need_mantis_weights(two):
     root, _, _ = two
-    result = compare(root, make=lambda model, rate_hz, seed, **kwargs: Fake(constant_answer),
+    result = compare(root, "csi-test",
+                     make=lambda model, rate_hz, seed, **kwargs: Fake(constant_answer),
                      models=("threshold", "mantis"))
     assert [f.models["mantis"].macro_f1.mean for f in result.folds] == pytest.approx([0.1, 0.1])
 
@@ -168,7 +190,7 @@ def recorded(tmp_path_factory):
 
 def test_dropped_ids_are_counted_and_the_fold_still_passes(recorded):
     root, ids = recorded
-    result = compare(root, make=lambda model, rate_hz, seed: Fake(constant_answer),
+    result = compare(root, "csi-test", make=lambda model, rate_hz, seed: Fake(constant_answer),
                      models=("threshold",))
     (fold,) = result.folds
     assert fold.held_out == "P1" and fold.test_ids == (ids["P1"],)
@@ -181,7 +203,7 @@ def test_dropped_ids_are_counted_and_the_fold_still_passes(recorded):
 
 def test_a_fold_rejected_by_the_recorder_rule_gives_no_result(recorded):
     root, ids = recorded
-    result = compare(root, make=lambda model, rate_hz, seed: Fake(constant_answer),
+    result = compare(root, "csi-test", make=lambda model, rate_hz, seed: Fake(constant_answer),
                      models=("threshold",))
     assert [f.held_out for f in result.folds] == ["P1"]
     (rejected,) = result.rejected
@@ -200,5 +222,56 @@ def test_a_fold_with_validation_sessions_stops_with_the_fr_25_error(tmp_path):
         return Fake(constant_answer)
 
     with pytest.raises(NotImplementedError, match="FR-25.*Sprint 6"):
-        compare(str(tmp_path), make=make, models=("threshold",))
+        compare(str(tmp_path), "csi-test", make=make, models=("threshold",))
     assert calls == []
+
+
+# -- dataset version (GES-85) ---------------------------------------------------------------
+def test_only_the_sessions_of_the_version_are_used(tmp_path, monkeypatch):
+    ids = {p: add_session(tmp_path, p, i) for i, p in enumerate(("P1", "P2", "P3"))}
+    folders = {p: os.path.dirname(session_json_path(tmp_path, sid)) for p, sid in ids.items()}
+    version = install_version(monkeypatch, {"csi-two": [folders["P1"], folders["P2"]]})
+    table = lookup(load_windows(str(tmp_path)))  # the windows of all three sessions
+    log = []
+    # With P3 the folds would have validation sessions and stop with the FR-25 error.
+    result = compare(str(tmp_path), "csi-two", models=("threshold",),
+                     make=lambda model, rate_hz, seed: Fake(constant_answer, log))
+    assert version.calls == [("load_version", "csi-two"), ("read_version", "csi-two")]
+    assert result.dataset_version == "csi-two"
+    assert result.content_sha256 == version_sha256("csi-two")
+    assert [f.held_out for f in result.folds] == ["P1", "P2"] and result.rejected == ()
+    for fold in result.folds:
+        assert ids["P3"] not in fold.train_ids + fold.test_ids
+        assert set(fold.models["threshold"].seeds[0].sessions) == set(fold.test_ids)
+    used = {table[x.tobytes()][1] for entry in log for x in entry[1]}
+    assert used == {ids["P1"], ids["P2"]}  # no window of P3 was fitted or predicted
+
+
+def test_a_version_error_stops_before_any_session_or_model(tmp_path, monkeypatch):
+    add_session(tmp_path, "P1", 0)
+    version = install_version(monkeypatch, error="sessions/x/trials.csv: changed (SHA-256 differs)")
+    made = []
+
+    def make(model, rate_hz, seed):
+        made.append(model)
+        return Fake(constant_answer)
+
+    with pytest.raises(version.VersionError, match="SHA-256 differs"):
+        compare(str(tmp_path), "csi-test", make=make, models=("threshold",))
+    assert made == []
+
+
+def test_a_session_of_the_version_that_cannot_be_read_stops_before_any_model(tmp_path):
+    sid = add_session(tmp_path, "P1", 0, counts={"push": 1})
+    path = session_json_path(tmp_path, sid)
+    with open(path, encoding="utf-8") as f:
+        meta = json.load(f)
+    del meta["participant_code"]
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(meta, f)
+    made = []
+    with pytest.raises(SessionLoadError, match="participant_code"):
+        compare(str(tmp_path), "csi-test", models=("threshold",),
+                make=lambda model, rate_hz, seed: made.append(model))
+    assert made == []
+    assert issubclass(SessionLoadError, ValueError)

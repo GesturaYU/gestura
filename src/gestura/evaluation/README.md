@@ -148,6 +148,16 @@ participant comparison (Section 2.2).
 
 ## What is compared
 
+- **Data: a named dataset version, checked first.** Results are computed on a dataset version
+  (GES-85, FR-30), never on whatever is in the folder. `compare(root, dataset_version, ...)`
+  calls `gestura.dataset.version.load_version(root, dataset_version)`, which checks the files of
+  the version against `versions/<name>.json` and raises `VersionError` if a file differs, is
+  missing or is extra; then the run stops before any window is made or any model is trained.
+  Only the session folders of the version are used for the folds and the windows; other
+  sessions under the root are left out. The version name and its `content_sha256`
+  (`read_version`) are reported with the result (protocol Section 6, "Versions"). A session of
+  the version whose `session.json` or `trials.csv` cannot be read raises `SessionLoadError`
+  (a `ValueError`), also before any training.
 - **Recognizers:** the threshold reference (`threshold`), the CNN trained from scratch (`cnn`)
   and Mantis (`mantis`), each with the settings fixed in advance on the Confluence page "Sprint 5
   Fixed Model Settings" (`gestura.models.fixed.make_recognizer`). The CNN runs with seeds 0–4;
@@ -202,39 +212,40 @@ the options of open question 5, which is decided in Sprint 6. For the CNN the co
 From the repository root, with `src` on the Python path (as for `splits.py`):
 
 ```
-python -m gestura.evaluation.compare "<private folder>\Gestura CSI Recordings" --dataset-version <name> --mantis-weights "<folder of the Mantis-8M weights>"
-python -m gestura.evaluation.compare "<private folder>\Gestura CSI Recordings" --dataset-version <name> --models threshold,cnn --out "<private folder>\comparison.json"
+python -m gestura.evaluation.compare "<private folder>\Gestura CSI Recordings" --dataset-version csi-v1 --mantis-weights "<folder of the Mantis-8M weights>"
+python -m gestura.evaluation.compare "<private folder>\Gestura CSI Recordings" --dataset-version csi-v1 --models threshold,cnn --out "<private folder>\comparison.json"
 ```
 
 | Option | Meaning |
 |---|---|
-| `--dataset-version` | Required: the name of the dataset version the result is computed on. |
+| `--dataset-version` | Required: the name of the dataset version (`versions/<name>.json` under the dataset root, made with `python -m gestura.dataset.version`). Its files are checked before anything else is loaded. |
 | `--models` | Comma-separated, from `threshold`, `cnn`, `mantis`; default all three. |
 | `--mantis-weights` | Folder of the pre-trained Mantis-8M weights; required when `mantis` is run. |
 | `--out` | Writes the full result as JSON. Refused inside the repository, because the session ids of real sessions stay in the private folder. |
 
 The CNN and Mantis need `requirements-models.txt` (torch).
 
-It prints a Markdown summary for pasting into a Confluence page: the versions, the notes, the
-metric definition, per fold the macro-F1 of each model (seed mean and SD), the lowest per-class
-F1, the difference from the threshold, the per-class F1 (seed mean) and the confusion matrices,
-then the per-session table with the spread, the pooled matrices and the rejected folds.
+It prints a Markdown summary for pasting into a Confluence page: the versions (among them the
+dataset version and its content SHA-256), the notes, the metric definition, per fold the
+macro-F1 of each model (seed mean and SD), the lowest per-class F1, the difference from the
+threshold, the per-class F1 (seed mean) and the confusion matrices, then the per-session table
+with the spread, the pooled matrices and the rejected folds.
 
-The JSON holds `dataset_version`, `code_commit` (as in `splits.py`, with `-dirty` for
-uncommitted changes), the settings page, the `schema_version` values of the sessions, the models
-and seeds, the installed versions of numpy and scikit-learn (and of torch and mantis-tsfm when
-installed), the metric definition and, per fold: the held-out code, the training and test
-session ids, per model the macro-F1 (mean, SD, number of seeds), precision, recall, F1, lowest
-per-class F1 and confusion matrix of every seed, the summed confusion matrix and the macro-F1
-per test session; the NFR-03 differences, the skipped windows per reason and the test windows
-per class. It also holds the rejected folds with their failures, the per-session table, the
-pooled matrices with their label, and the notes.
+The JSON holds `dataset_version` and its `content_sha256`, `code_commit` (as in `splits.py`,
+with `-dirty` for uncommitted changes), the settings page, the `schema_version` values of the
+sessions, the models and seeds, the installed versions of numpy and scikit-learn (and of torch
+and mantis-tsfm when installed), the metric definition and, per fold: the held-out code, the
+training and test session ids, per model the macro-F1 (mean, SD, number of seeds), precision,
+recall, F1, lowest per-class F1 and confusion matrix of every seed, the summed confusion matrix
+and the macro-F1 per test session; the NFR-03 differences, the skipped windows per reason and
+the test windows per class. It also holds the rejected folds with their failures, the
+per-session table, the pooled matrices with their label, and the notes.
 
 | Exit code | Meaning |
 |---|---|
 | 0 | Every fold gave a result. |
 | 1 | A fold was rejected, no fold gave a result, or a fold has validation sessions (FR-25). |
-| 2 | No session under the path; a session cannot be loaded; `mantis` without `--mantis-weights`; or an invalid option (`--dataset-version` missing, an unknown model, `--out` inside the repository). |
+| 2 | No session under the path; the dataset version does not match the files or cannot be read (`VersionError`, with its message, before any training); a session cannot be loaded; `mantis` without `--mantis-weights`; or an invalid option (`--dataset-version` missing, an unknown model, `--out` inside the repository). |
 
 ## Notes written with every result
 
@@ -264,13 +275,15 @@ pooled matrices with their label, and the notes.
 python -m pytest tests/evaluation
 ```
 
-They run without torch and without `gestura.models`, on synthetic sessions
-(`gestura.processing.synthetic`) with fake recognizers (`tests/evaluation/compare_fakes.py`):
+They run without torch, on synthetic sessions (`gestura.processing.synthetic`) with fake
+recognizers and stand-ins for `gestura.dataset.version` and `gestura.models.fixed`
+(`tests/evaluation/compare_fakes.py`), so they also run before GES-85 is on main:
 
 - `test_metrics.py`: the metrics on small hand-computed examples.
 - `test_compare.py`: the runner: perfect and constant fakes, training only on training windows,
-  the CNN seeds, the NFR-03 difference, skipped windows, rejected folds, the FR-25 stop and the
-  Mantis weights check.
+  the CNN seeds, the NFR-03 difference, skipped windows, rejected folds, the FR-25 stop, the
+  Mantis weights check, and the dataset version (only its sessions are used; a `VersionError`
+  or an unreadable session stops the run before any model is made).
 - `test_report.py`: the JSON and the summary, the per-session table and spread, the pooled
-  matrix label, the fixed notes, the library versions without torch, and the command line with
-  its exit codes.
+  matrix label, the fixed notes, the library versions without torch, the dataset version and
+  its `content_sha256`, and the command line with its exit codes (a `VersionError` gives 2).
