@@ -84,6 +84,11 @@ On macOS the cue tones need `sounddevice` (installed from `requirements.txt`); t
 30 ms after the recorded cue time, a fixed offset. Without it they fall back to `afplay`, which can
 start 0.3-0.9 s late, and a warning is printed.
 
+On Windows the cue tones use `winsound.Beep` (150 ms). On some laptops the audio device sleeps
+while nothing is playing, and the short beeps are then not heard (GES-84, Windows 10). Play quiet
+audio in the background for the whole session. If the first beeps are not heard, stop the session
+at once, delete it and record it again; it is not part of the dataset.
+
 A dry run writes no `receivers/*.ndjson` or `events.ndjson`, and its `packet_metrics` stay
 placeholders with `provisional: true`.
 
