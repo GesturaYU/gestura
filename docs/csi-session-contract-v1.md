@@ -79,7 +79,10 @@ sessions/<YYYY-MM-DD>_<session_id>/
   receivers/rx2.ndjson       # only when a second receiver is used
   trials.csv                # only for cued trials
   events.ndjson
+versions/<name>.json        # dataset versions (GES-85)
 ```
+
+A dataset version lists whole sessions with the SHA-256 of each file, so that a result names the exact data it used ([dataset README](../src/gestura/dataset/README.md), "Dataset versions"). Its file holds session ids and codes and stays next to `sessions/`; only its summary is committed (`docs/dataset-versions/`).
 
 A session is one participant recording in one room on one day ([recording procedure](https://gestura-se4910.atlassian.net/wiki/spaces/GP/pages/23101469/Recording+Procedure+and+Consent+Form), Section 4). `session.json` is created before capture and finalized afterward. Required keys:
 

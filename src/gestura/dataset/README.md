@@ -18,6 +18,7 @@ Gestura CSI Recordings/              # coded session data only (team OneDrive)
     receivers/rx1.ndjson           # one file per receiver
     receivers/rx2.ndjson
     events.ndjson
+  versions/<name>.json               # dataset versions (see below)
 
 Gestura Signed Consent/              # separate folder, never inside the one above
   signed forms and written confirmations
@@ -65,7 +66,7 @@ At most 20 findings per file and level are listed; the rest are counted in one l
 | `receivers/<id>.ndjson` | One JSON record per line with the host fields and the 25 wire fields; `receiver_id` of the file; `host_monotonic_ns` never going back; `raw_line` parsed again with the GES-69 parser gives the same fields. Records with another channel or bandwidth than `session.json` are warned about. |
 | `events.ndjson` | Each event has the common fields, a listed receiver and one of the kinds `malformed_record`, `receiver_restarted`, `config_mismatch`, `receiver_disconnected`, `receiver_reconnected`, `receiver_stalled`, `receiver_resumed`, with its own fields; `malformed_record` reasons are the seven reason codes. `receiver_stalled` / `receiver_resumed` come from the GES-69 reader and are added to the contract's events table by GES-70. |
 | Labels against packets | For trials that did not fail: the cue window must lie inside each receiver's records (otherwise the label cannot be matched, an error). A window with fewer than 80 % of 80 packets/s (NFR-09), or during a receiver disconnect, is warned about. |
-| Dataset root | Duplicate `session_id`s; files directly in `sessions/` (error) or next to it (warning). |
+| Dataset root | Duplicate `session_id`s; files directly in `sessions/` (error) or next to it (warning), except the `versions/` folder. |
 
 **Dry runs.** A session whose `collection_tool_version` starts with `dry-run` comes from the
 recording flow with synthetic receivers (GES-71). It has no receiver or event files, so these are
@@ -73,6 +74,60 @@ reported as info instead of errors.
 
 Not checked here: recomputing `packet_metrics` from the records (the GES-70 metrics tool does
 that).
+
+## Dataset versions (GES-85)
+
+`version.py` fixes the sessions a result uses (FR-30). A version is a list of whole sessions,
+never parts of one. Each result names its version, and anyone with the private folder can check
+that their copy holds exactly the same files.
+
+```
+python -m gestura.dataset.version "<path to Gestura CSI Recordings>" --name csi-v1 --sessions <folder> <folder> --summary docs/dataset-versions/csi-v1.md
+python -m gestura.dataset.version "<path to Gestura CSI Recordings>" --check csi-v1
+```
+
+**One board setup per version.** Sessions recorded with another placement are different data: a
+model trained on one setup does not carry over to the other (PR #28 review). Name the session
+folders of one setup with `--sessions`; without it, every session folder under `sessions/` is
+used. The tool warns, and the summary says so, when the board heights or distances of the
+sessions differ.
+
+Building a version:
+
+1. The sessions (all, or those named with `--sessions`) are checked with the validator above.
+   An error in the dataset root itself (for example a duplicate `session_id`) stops the tool.
+2. A session is left out, with the reason, when it fails the validator, is a dry run, has
+   provisional packet metrics, or does not meet NFR-09 (at least 80 packets/s and loss below 5 %
+   for every receiver). Such sessions are not used for training.
+3. For each other session the version lists `session_id`, `schema_version`, participant, room
+   and day, placement, accepted and failed trials per class, packet rate and loss per receiver,
+   and the size and SHA-256 of every file. `content_sha256` is one hash over all sessions: two
+   copies with the same value hold the same data.
+4. The version is written to `versions/<name>.json` next to `sessions/`. It holds session ids
+   and codes, so the tool refuses to write it inside the repository. A version is never
+   changed: an existing name is refused, and new sessions go into a new version.
+5. `--summary` writes the part that is committed: sessions per room, participant and day, board
+   heights and distance per session, accepted samples per class against NFR-04, packet rate and
+   loss per session against NFR-09, and the sessions left out. It has no session ids, recording
+   dates, participant and room codes or free-text placement descriptions.
+
+`--check <name>` first recomputes the hashes of the version file, so an edited version file is
+reported, and then compares the files under `sessions/` with it and reports every changed,
+missing or extra file (exit code 1). Its `content_sha256` can also be compared with the committed
+summary. Code that trains or evaluates takes the session folders from the version, after the
+same check:
+
+```python
+from gestura.dataset.version import load_version
+from gestura.evaluation.splits import load_session_info
+from gestura.processing import load_windows
+
+paths = load_version("<path to Gestura CSI Recordings>", "csi-v1")  # stops if a file differs
+sessions = [load_session_info(p) for p in paths]                   # held-out splits (GES-86)
+windows = load_windows(paths)                                       # windows (GES-87)
+```
+
+Summaries of the versions: [`docs/dataset-versions/`](../../../docs/dataset-versions/).
 
 ## Tests
 
