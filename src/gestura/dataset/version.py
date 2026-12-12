@@ -1,18 +1,23 @@
 """Build and check dataset versions (GES-85, FR-30).
 
-A dataset version is a fixed list of whole sessions. Every session under `sessions/` is checked
-with the session validator (GES-72) first. For each session that is used, the version lists its
-`session_id`, schema version and the SHA-256 of every file, so that a result can name the exact
-data it used and a copy of the dataset can be checked against it. Sessions that are not used
-are listed with the reason.
+A dataset version is a fixed list of whole sessions. The sessions under `sessions/` (or the
+folders named with `--sessions`) are checked with the session validator (GES-72) first. For each
+session that is used, the version lists its `session_id`, schema version, placement and the
+SHA-256 of every file, so that a result can name the exact data it used and a copy of the
+dataset can be checked against it. Sessions that are not used are listed with the reason.
 
-    python -m gestura.dataset.version "<Gestura CSI Recordings>" --name csi-v1 --summary docs/dataset-versions/csi-v1.md
+    python -m gestura.dataset.version "<Gestura CSI Recordings>" --name csi-v1 --sessions <folder> <folder> --summary docs/dataset-versions/csi-v1.md
     python -m gestura.dataset.version "<Gestura CSI Recordings>" --check csi-v1
+
+A version holds the sessions of one board setup: sessions recorded with another placement are
+different data, so they go into another version (choose them with `--sessions`). The tool warns
+when the board heights or distances of the sessions differ.
 
 The version file, `<dataset root>/versions/<name>.json`, holds session ids and participant and
 room codes, so it stays in the private folder: the tool refuses to write it inside the
-repository. The summary (`--summary`) holds only counts, room types and packet figures, and is
-the part that is committed. A version is never changed; new sessions go into a new version.
+repository. The summary (`--summary`) holds only counts, room types, board heights and distances
+and packet figures, and is the part that is committed. A version is never changed; new sessions
+go into a new version.
 
 Exit code 0: version written, or check passed. 1: no version written, or the check failed.
 2: the path is not a dataset root.
@@ -137,8 +142,41 @@ def _nfr09_problem(packets: Dict[str, dict]):
     return ("nfr09_not_met", "; ".join(below)) if below else None
 
 
-def build_version(root, name: str, created_utc: Optional[datetime] = None) -> dict:
-    """Validate every session under `root`/sessions and return the version (not yet written)."""
+def _chosen(reports, root: Path, sessions):
+    """The validator reports of the session folders named in `sessions` (None: all of them)."""
+    if sessions is None:
+        return list(reports), None
+    names = [Path(s).name for s in sessions]  # a folder name, or a path ending in it
+    if not names:
+        raise VersionError("--sessions names no session folder")
+    twice = sorted(n for n, k in Counter(names).items() if k > 1)
+    if twice:
+        raise VersionError(f"--sessions names a folder more than once: {', '.join(twice)}")
+    by_name = {r.session_dir.name: r for r in reports}
+    unknown = [n for n in names if n not in by_name]
+    if unknown:
+        raise VersionError(f"no session folder in {root / 'sessions'}: {', '.join(unknown)}")
+    return [by_name[n] for n in names], sorted(names)
+
+
+def _setup(session: dict):
+    """Board heights and distances of a session, to compare the setups of a version."""
+    p = session.get("placement") or {}
+    receivers = p.get("receivers") or {}
+    return (p.get("sender_height_m"),
+            tuple(sorted((rid, r.get("height_m"), r.get("distance_from_sender_m")) for rid, r in receivers.items())))
+
+
+def mixed_setups(manifest: dict) -> bool:
+    """True when the sessions of a version differ in board heights or distances."""
+    return len({_setup(s) for s in manifest["sessions"]}) > 1
+
+
+def build_version(root, name: str, created_utc: Optional[datetime] = None, sessions=None) -> dict:
+    """Validate the sessions under `root`/sessions and return the version (not yet written).
+
+    sessions: folder names under sessions/ to use; None uses every session folder.
+    """
     root = Path(root)
     if not NAME_RE.fullmatch(name or ""):
         raise VersionError(f"version name {name!r}: use lower-case letters, digits, '.', '-' or '_', "
@@ -149,9 +187,10 @@ def build_version(root, name: str, created_utc: Optional[datetime] = None) -> di
     root_errors = [str(f) for f in result.findings if f.level == ERROR]
     if root_errors:
         raise VersionError("the dataset root has errors; fix them first:\n  " + "\n  ".join(root_errors))
+    reports, selected = _chosen(result.sessions, root, sessions)
 
     included, excluded = [], []
-    for report in result.sessions:
+    for report in reports:
         folder = report.session_dir.name
         if not report.passed:
             excluded.append({"folder": folder, "session_id": report.session_id, "reason": "validator_errors",
@@ -176,7 +215,7 @@ def build_version(root, name: str, created_utc: Optional[datetime] = None) -> di
             "recording_date": meta["recording_date"], "participant_code": meta["participant_code"],
             "recorder_code": meta.get("recorder_code"), "room_id": meta["room_id"],
             "room_type": meta["room_type"], "room_role": meta["room_role"],
-            "validator_warnings": report.count(WARNING),
+            "placement": meta["placement"], "validator_warnings": report.count(WARNING),
             "accepted_trials": accepted, "failed_trials": failed, "packets": packets,
             "files": files, "sha256": session_sha256(files),
         })
@@ -190,6 +229,7 @@ def build_version(root, name: str, created_utc: Optional[datetime] = None) -> di
         "created_utc": created.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "tool": TOOL,
         "code_commit": code_commit(),
+        "selected_folders": selected,  # None: every session folder under sessions/ was considered
         "schema_versions": sorted({s["schema_version"] for s in included}),
         "content_sha256": content_sha256(included),
         "sessions": included,
@@ -235,9 +275,18 @@ def read_version(root, name: str) -> dict:
 
 
 def check_version(root, name: str) -> List[str]:
-    """Compare the sessions of a version with the files under `root`; [] means unchanged."""
+    """Compare the sessions of a version with the files under `root`; [] means unchanged.
+
+    The hashes of the version file are recomputed first, so an edited version file is
+    reported; its content_sha256 can also be compared with the committed summary.
+    """
     manifest = read_version(root, name)
-    problems = []
+    problems = [f"{VERSIONS_DIR}/{name}.json: the sha256 of {s['folder']} does not match its file list "
+                "(the version file was changed)"
+                for s in manifest["sessions"] if session_sha256(s["files"]) != s["sha256"]]
+    if content_sha256(manifest["sessions"]) != manifest["content_sha256"]:
+        problems.append(f"{VERSIONS_DIR}/{name}.json: content_sha256 does not match its sessions "
+                        "(the version file was changed)")
     for s in manifest["sessions"]:
         folder = Path(root) / "sessions" / s["folder"]
         if not folder.is_dir():
@@ -271,8 +320,34 @@ def _spread(counter: Counter) -> str:
     return ", ".join(str(v) for v in values)
 
 
+def _metres(value) -> str:
+    return f"{value:g} m" if isinstance(value, (int, float)) and not isinstance(value, bool) else "-"
+
+
+def _setup_lines(sessions: List[dict], mixed: bool) -> List[str]:
+    out = [
+        "## Board setup per session",
+        "",
+        "Board heights and the distance from the sender, from `placement` in `session.json`; the "
+        "free-text placement description stays in the private version file. A version holds the "
+        "sessions of one setup.",
+        "",
+    ]
+    if mixed:
+        out += ["**The board heights or distances differ between the sessions of this version.**", ""]
+    out += ["| Session | Room type | Sender height | Receiver | Receiver height | Distance |",
+            "|---|---|---|---|---|---|"]
+    for i, s in enumerate(sessions, start=1):
+        p = s.get("placement") or {}
+        for rid, r in sorted((p.get("receivers") or {"-": {}}).items()):
+            out.append(f"| {i} | {s['room_type']} | {_metres(p.get('sender_height_m'))} | {rid} "
+                       f"| {_metres(r.get('height_m'))} | {_metres(r.get('distance_from_sender_m'))} |")
+    return out + [""]
+
+
 def summary_markdown(manifest: dict) -> str:
-    """The summary of a version for the repository: counts, room types and packet figures only."""
+    """The summary of a version for the repository: counts, room types, board heights and
+    distances, and packet figures only."""
     name, sessions, excluded = manifest["dataset_version"], manifest["sessions"], manifest["excluded"]
     commit = manifest["code_commit"]
     dirty = "-dirty" if commit.endswith("-dirty") else ""
@@ -300,7 +375,8 @@ def summary_markdown(manifest: dict) -> str:
         f"- Content SHA-256: `{manifest['content_sha256']}`",
         f"- Schema version: {', '.join(manifest['schema_versions'])}",
         f"- Sessions: {len(sessions)} used ({types['cued_trials']} `cued_trials`, "
-        f"{types['continuous_no_gesture']} `continuous_no_gesture`), {len(excluded)} left out",
+        f"{types['continuous_no_gesture']} `continuous_no_gesture`), {len(excluded)} left out; "
+        + ("chosen with `--sessions`" if manifest.get("selected_folders") else "every session folder considered"),
         "",
         "Check a copy of the dataset with "
         f"`python -m gestura.dataset.version \"<Gestura CSI Recordings>\" --check {name}`.",
@@ -317,6 +393,7 @@ def summary_markdown(manifest: dict) -> str:
         f"Room role: {roles['dataset']} sessions in `dataset` rooms, {roles['final_demo']} in the "
         "`final_demo` room.",
         "",
+        *_setup_lines(sessions, mixed_setups(manifest)),
         "## Accepted samples per class (NFR-04)",
         "",
         "Counted from the trial labels in `trials.csv`; failed trials are left out.",
@@ -382,8 +459,12 @@ def main(argv=None) -> int:
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--name", help="name of the new version, e.g. csi-v1")
     g.add_argument("--check", metavar="NAME", help="check that the files of version NAME are unchanged")
+    p.add_argument("--sessions", nargs="+", metavar="FOLDER",
+                   help="with --name: use only these session folders under sessions/ (one board setup)")
     p.add_argument("--summary", help="also write the summary (Markdown, no session ids or codes) to this file")
     args = p.parse_args(argv)
+    if args.check and args.sessions:
+        p.error("--sessions is used with --name; --check takes the sessions from the version file")
 
     root = Path(args.root)
     if not (root / "sessions").is_dir():
@@ -393,7 +474,7 @@ def main(argv=None) -> int:
         if args.check:
             problems = check_version(root, args.check)
             if problems:
-                print(f"Version {args.check}: FAILED, the files differ from the version:")
+                print(f"Version {args.check}: FAILED")
                 for line in problems:
                     print(f"  {line}")
                 return 1
@@ -401,8 +482,11 @@ def main(argv=None) -> int:
             print(f"Version {args.check}: {len(manifest['sessions'])} sessions, all files unchanged "
                   f"(content SHA-256 {manifest['content_sha256']}).")
         else:
-            manifest = build_version(root, args.name)
+            manifest = build_version(root, args.name, sessions=args.sessions)
             _print_version(manifest, write_version(root, manifest))
+            if mixed_setups(manifest):
+                print("warning: the board heights or distances differ between the sessions; a version "
+                      "should hold one setup (choose its sessions with --sessions)", file=sys.stderr)
     except VersionError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1

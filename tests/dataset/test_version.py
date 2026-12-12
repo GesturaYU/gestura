@@ -192,3 +192,78 @@ def test_command_line(root, tmp_path, capsys):
     assert dv.main([str(root), "--check", "csi-v1"]) == 1
     assert dv.main([str(root), "--check", "csi-v9"]) == 1         # no such version
     assert dv.main([str(tmp_path / "nothing"), "--name", "csi-v1"]) == 2
+
+
+# -- choosing sessions and board setups (review of PR #28) ----------------------------------
+def _move_boards(folder, height):
+    path = Path(folder) / "session.json"
+    s = json.loads(path.read_text(encoding="utf-8"))
+    s["placement"]["sender_height_m"] = height
+    s["placement"]["receivers"]["rx1"]["height_m"] = height
+    path.write_text(json.dumps(s, indent=2), encoding="utf-8")
+
+
+def test_sessions_option_uses_only_the_named_folders(root):
+    first, second = _folders(root)
+    m = dv.build_version(root, "csi-v1", CREATED, sessions=[second.name])
+    assert [s["folder"] for s in m["sessions"]] == [second.name]
+    assert m["selected_folders"] == [second.name]
+    assert m["excluded"] == []
+    assert dv.build_version(root, "all", CREATED)["selected_folders"] is None
+    by_path = dv.build_version(root, "by-path", CREATED, sessions=[str(first)])  # a path ending in the folder
+    assert [s["folder"] for s in by_path["sessions"]] == [first.name]
+
+
+@pytest.mark.parametrize("names, message", [(["2026-01-01_S20260101-000000"], "no session folder"),
+                                            ([], "names no session folder")])
+def test_sessions_option_refuses_unknown_or_empty_lists(root, names, message):
+    with pytest.raises(dv.VersionError, match=message):
+        dv.build_version(root, "csi-v1", CREATED, sessions=names)
+
+
+def test_sessions_option_refuses_a_folder_named_twice(root):
+    name = _folders(root)[0].name
+    with pytest.raises(dv.VersionError, match="more than once"):
+        dv.build_version(root, "csi-v1", CREATED, sessions=[name, name])
+
+
+def test_version_records_the_placement_and_notices_mixed_setups(root):
+    m = dv.build_version(root, "csi-v1", CREATED)
+    assert m["sessions"][0]["placement"]["sender_height_m"] == 0.75
+    assert not dv.mixed_setups(m)
+    _move_boards(_folders(root)[1], 0.45)
+    mixed = dv.build_version(root, "csi-v2", CREATED)
+    assert dv.mixed_setups(mixed)
+    assert "differ between the sessions" in dv.summary_markdown(mixed)
+    assert "differ between" not in dv.summary_markdown(m)
+
+
+def test_summary_shows_the_board_heights_and_distance_without_the_description(root):
+    text = dv.summary_markdown(dv.build_version(root, "csi-v1", CREATED))
+    assert "| 1 | campus | 0.75 m | rx1 | 0.75 m | 1 m |" in text
+    assert "| 2 | residential | 0.75 m | rx1 | 0.75 m | 1 m |" in text
+    assert "synthetic session, no boards" not in text  # free text stays in the private file
+
+
+def test_check_notices_an_edited_version_file(root):
+    path = dv.write_version(root, dv.build_version(root, "csi-v1", CREATED))
+    m = json.loads(path.read_text(encoding="utf-8"))
+    m["sessions"][0]["files"][0]["sha256"] = "0" * 64
+    path.write_text(json.dumps(m), encoding="utf-8")
+    problems = dv.check_version(root, "csi-v1")
+    assert any("does not match its file list" in p for p in problems)
+    m["sessions"][0]["sha256"] = dv.session_sha256(m["sessions"][0]["files"])  # also edit the session hash
+    path.write_text(json.dumps(m), encoding="utf-8")
+    assert any("content_sha256 does not match" in p for p in dv.check_version(root, "csi-v1"))
+
+
+def test_command_line_with_sessions(root, tmp_path, capsys):
+    first, second = _folders(root)
+    _move_boards(second, 0.45)
+    assert dv.main([str(root), "--name", "one-setup", "--sessions", first.name]) == 0
+    assert "warning" not in capsys.readouterr().err
+    assert dv.main([str(root), "--name", "mixed"]) == 0
+    assert "board heights or distances differ" in capsys.readouterr().err
+    assert dv.main([str(root), "--name", "unknown", "--sessions", "nothing"]) == 1
+    with pytest.raises(SystemExit):
+        dv.main([str(root), "--check", "one-setup", "--sessions", first.name])

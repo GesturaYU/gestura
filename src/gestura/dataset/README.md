@@ -82,31 +82,40 @@ never parts of one. Each result names its version, and anyone with the private f
 that their copy holds exactly the same files.
 
 ```
-python -m gestura.dataset.version "<path to Gestura CSI Recordings>" --name csi-v1 --summary docs/dataset-versions/csi-v1.md
+python -m gestura.dataset.version "<path to Gestura CSI Recordings>" --name csi-v1 --sessions <folder> <folder> --summary docs/dataset-versions/csi-v1.md
 python -m gestura.dataset.version "<path to Gestura CSI Recordings>" --check csi-v1
 ```
 
+**One board setup per version.** Sessions recorded with another placement are different data: a
+model trained on one setup does not carry over to the other (PR #28 review). Name the session
+folders of one setup with `--sessions`; without it, every session folder under `sessions/` is
+used. The tool warns, and the summary says so, when the board heights or distances of the
+sessions differ.
+
 Building a version:
 
-1. Every session under `sessions/` is checked with the validator above. An error in the dataset
-   root itself (for example a duplicate `session_id`) stops the tool.
+1. The sessions (all, or those named with `--sessions`) are checked with the validator above.
+   An error in the dataset root itself (for example a duplicate `session_id`) stops the tool.
 2. A session is left out, with the reason, when it fails the validator, is a dry run, has
    provisional packet metrics, or does not meet NFR-09 (at least 80 packets/s and loss below 5 %
    for every receiver). Such sessions are not used for training.
 3. For each other session the version lists `session_id`, `schema_version`, participant, room
-   and day, accepted and failed trials per class, packet rate and loss per receiver, and the
-   size and SHA-256 of every file. `content_sha256` is one hash over all sessions: two copies
-   with the same value hold the same data.
+   and day, placement, accepted and failed trials per class, packet rate and loss per receiver,
+   and the size and SHA-256 of every file. `content_sha256` is one hash over all sessions: two
+   copies with the same value hold the same data.
 4. The version is written to `versions/<name>.json` next to `sessions/`. It holds session ids
    and codes, so the tool refuses to write it inside the repository. A version is never
    changed: an existing name is refused, and new sessions go into a new version.
-5. `--summary` writes the part that is committed: sessions per room, participant and day,
-   accepted samples per class against NFR-04, packet rate and loss per session against NFR-09,
-   and the sessions left out. It has no session ids, dates or participant and room codes.
+5. `--summary` writes the part that is committed: sessions per room, participant and day, board
+   heights and distance per session, accepted samples per class against NFR-04, packet rate and
+   loss per session against NFR-09, and the sessions left out. It has no session ids, recording
+   dates, participant and room codes or free-text placement descriptions.
 
-`--check <name>` compares the files under `sessions/` with the version and reports every
-changed, missing or extra file (exit code 1). Code that trains or evaluates takes the session
-folders from the version, after the same check:
+`--check <name>` first recomputes the hashes of the version file, so an edited version file is
+reported, and then compares the files under `sessions/` with it and reports every changed,
+missing or extra file (exit code 1). Its `content_sha256` can also be compared with the committed
+summary. Code that trains or evaluates takes the session folders from the version, after the
+same check:
 
 ```python
 from gestura.dataset.version import load_version
