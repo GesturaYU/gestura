@@ -122,7 +122,7 @@ The split code must run these checks for every fold before any result is reporte
 | Sessions | The `session_id`s of training, validation and test. |
 | Sample counts | Accepted samples per class (failed trials excluded) for the whole dataset and in training, validation and test (NFR-04). Samples are counted from the trial labels in `trials.csv`, as NFR-04 counts them from the dataset labels. |
 | Metric definition | Macro-averaged F1 as the unweighted mean of the per-class F1 over the four classes `push`, `slow_wave`, `fast_wave` and `no_gesture` (NFR-01). Per-class precision, recall and F1 from the confusion matrix, and the lowest per-class F1 (NFR-02). The difference in macro-averaged F1 between the selected recognizer and the threshold reference, on the same test sessions (NFR-03). The 95% confidence interval from resampling complete test sessions (NFR-01); for NFR-03, the 95% confidence interval of the paired difference (Table 12) (see open question 5). |
-| Versions | `schema_version` and the commit of the evaluation code, so that the result can be reproduced. |
+| Versions | The dataset version and its `content_sha256` (GES-85, [dataset README](../src/gestura/dataset/README.md), "Dataset versions"), `schema_version` and the commit of the evaluation code, so that the result can be reproduced. |
 
 ## 7. Later work
 
