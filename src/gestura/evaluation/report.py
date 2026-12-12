@@ -2,8 +2,8 @@
 
 Turns a gestura.evaluation.compare.Comparison into what docs/evaluation-splits-v1.md, Section 6
 asks to report with each result: the metric definition, the sessions, the versions (the
-dataset version and its content_sha256 (GES-85), schema_version, code commit, libraries) and,
-per fold, the scores of every model. It adds two views over all folds:
+dataset version and its content_sha256 (GES-85), schema_version, code commit, libraries,
+Python and platform) and, per fold, the scores of every model. It adds two views over all folds:
 
 - the per-test-session table: the macro-F1 of every test session (the seed mean for a model
   with several seeds), with the lowest, the highest and the spread between them;
@@ -15,6 +15,7 @@ not a measurement against the targets (Section 8).
 """
 from __future__ import annotations
 
+import platform
 from importlib import metadata
 
 from gestura.app.collection.session_files import CLASS_LABELS
@@ -151,6 +152,8 @@ def report_dict(comparison):
         "models": list(comparison.models),
         "seeds": {m: list(s) for m, s in comparison.seeds.items()},
         "libraries": library_versions(),
+        "python": platform.python_version(),
+        "platform": platform.platform(),
         "class_labels": list(CLASS_LABELS),
         "metric_definition": METRIC_DEFINITION,
         "folds": [_fold(f) for f in comparison.folds],
@@ -193,7 +196,9 @@ def summary_markdown(report):
            f"- schema_version: {', '.join(report['schema_versions']) or '-'}",
            "- Models and seeds: " + "; ".join(
                f"{m} {', '.join(map(str, report['seeds'][m]))}" for m in report["models"]),
-           "- Libraries: " + ", ".join(f"{k} {v}" for k, v in report["libraries"].items()),
+           "- Libraries: " + ", ".join(
+               [f"{k} {v}" for k, v in report["libraries"].items()]
+               + [f"Python {report['python']}", f"platform {report['platform']}"]),
            "", "## Notes", ""]
     out += [f"- {note}" for note in report["notes"]]
     out += ["", "## Metric definition", "", report["metric_definition"]]

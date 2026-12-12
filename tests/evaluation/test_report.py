@@ -172,6 +172,25 @@ def test_library_versions_without_torch(monkeypatch):
     assert library_versions()["numpy"] == "not installed"
 
 
+def test_python_and_platform_next_to_the_libraries(result, commit, monkeypatch):
+    installed = {"numpy": "2.0.0", "scikit-learn": "1.9.1"}
+
+    def version(name):
+        if name not in installed:
+            raise metadata.PackageNotFoundError(name)
+        return installed[name]
+
+    monkeypatch.setattr(report.metadata, "version", version)
+    monkeypatch.setattr(report.platform, "python_version", lambda: "3.13.1")
+    monkeypatch.setattr(report.platform, "platform", lambda: "Linux-6.8.0-x86_64-with-glibc2.39")
+    data = report_dict(result)
+    assert data["libraries"] == installed
+    assert data["python"] == "3.13.1"
+    assert data["platform"] == "Linux-6.8.0-x86_64-with-glibc2.39"
+    assert ("- Libraries: numpy 2.0.0, scikit-learn 1.9.1, Python 3.13.1, "
+            "platform Linux-6.8.0-x86_64-with-glibc2.39") in summary_markdown(data).splitlines()
+
+
 def test_summary_has_the_same_tables(two, result, commit):
     _, ids, _ = two
     summary = summary_markdown(report_dict(result))

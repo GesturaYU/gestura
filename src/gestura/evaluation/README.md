@@ -234,12 +234,13 @@ with the spread, the pooled matrices and the rejected folds.
 The JSON holds `dataset_version` and its `content_sha256`, `code_commit` (as in `splits.py`,
 with `-dirty` for uncommitted changes), the settings page, the `schema_version` values of the
 sessions, the models and seeds, the installed versions of numpy and scikit-learn (and of torch
-and mantis-tsfm when installed), the metric definition and, per fold: the held-out code, the
-training and test session ids, per model the macro-F1 (mean, SD, number of seeds), precision,
-recall, F1, lowest per-class F1 and confusion matrix of every seed, the summed confusion matrix
-and the macro-F1 per test session; the NFR-03 differences, the skipped windows per reason and
-the test windows per class. It also holds the rejected folds with their failures, the
-per-session table, the pooled matrices with their label, and the notes.
+and mantis-tsfm when installed), the Python version and platform, the metric definition and,
+per fold: the held-out code, the training and test session ids, per model the macro-F1 (mean,
+SD, number of seeds), precision, recall, F1, lowest per-class F1 and confusion matrix of every
+seed, the summed confusion matrix and the macro-F1 per test session; the NFR-03 differences,
+the skipped windows per reason and the test windows per class. It also holds the rejected folds
+with their failures, the per-session table, the pooled matrices with their label, and the
+notes.
 
 | Exit code | Meaning |
 |---|---|
@@ -285,5 +286,6 @@ recognizers and stand-ins for `gestura.dataset.version` and `gestura.models.fixe
   Mantis weights check, and the dataset version (only its sessions are used; a `VersionError`
   or an unreadable session stops the run before any model is made).
 - `test_report.py`: the JSON and the summary, the per-session table and spread, the pooled
-  matrix label, the fixed notes, the library versions without torch, the dataset version and
-  its `content_sha256`, and the command line with its exit codes (a `VersionError` gives 2).
+  matrix label, the fixed notes, the library versions without torch, Python and the platform,
+  the dataset version and its `content_sha256`, and the command line with its exit codes (a
+  `VersionError` gives 2).
