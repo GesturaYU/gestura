@@ -142,6 +142,10 @@ def test_fixed_notes_are_always_written(result, commit):
                  "Section 8", "also changes the room", "FR-32", "held-out day",
                  "held-out room", "open question 5"):
         assert text in joined
+    assert FIXED_NOTES[-1] == (
+        "Later work: confidence intervals (FR-32), the selection by validation macro-F1 (FR-25), "
+        "the held-out day and held-out room comparisons, and how folds are combined (open "
+        "question 5).")  # GES-90 criterion 3
     data = report_dict(result)
     assert data["notes"] == list(FIXED_NOTES)
     summary = summary_markdown(data)

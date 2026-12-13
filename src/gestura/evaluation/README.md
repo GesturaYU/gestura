@@ -259,8 +259,8 @@ notes.
 - With one participant per room, each held-out participant fold also changes the room: a fold
   result and a per-session result include the room difference as well as the participant
   difference.
-- Later work: confidence intervals (FR-32), the held-out day and held-out room comparisons, and
-  how folds are combined (open question 5).
+- Later work: confidence intervals (FR-32), the selection by validation macro-F1 (FR-25), the
+  held-out day and held-out room comparisons, and how folds are combined (open question 5).
 
 ## Later work
 
