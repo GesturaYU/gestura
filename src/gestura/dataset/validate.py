@@ -63,6 +63,7 @@ MIN_PACKET_RATE_HZ = FlowConfig().min_packet_rate_hz  # NFR-09
 MIN_WINDOW_FRACTION = 0.8  # as in gestura.app.collection.alignment.check_alignment
 MAX_FINDINGS_PER_FILE = 20  # per file and level; the rest are summarized
 OS_METADATA = {".DS_Store", "Thumbs.db", "desktop.ini"}
+VERSIONS_DIR = "versions"  # dataset versions next to sessions/ (GES-85, contract Section 3)
 
 _SESSION_ID_RE = re.compile(r"S\d{8}-\d{6}")
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -843,9 +844,12 @@ def validate_path(path) -> Optional[ValidationResult]:
     if (path / "sessions").is_dir():
         sessions_dir = path / "sessions"
         for entry in sorted(path.iterdir()):
+            if entry.name == VERSIONS_DIR and entry.is_dir():
+                continue
             if entry.name != "sessions" and not _ignored(entry):
                 result.findings.append(Finding(WARNING, entry.name, "", "", "not part of the dataset layout "
-                                       f"(contract Section 3: <root>/sessions/<date>_<session_id>/); {CONSENT_NOTE}"))
+                                       f"(contract Section 3: <root>/sessions/<date>_<session_id>/ and "
+                                       f"<root>/{VERSIONS_DIR}/); {CONSENT_NOTE}"))
     elif path.name == "sessions" and path.is_dir():
         sessions_dir = path
     else:
