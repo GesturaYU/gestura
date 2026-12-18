@@ -81,7 +81,7 @@ def _setup(tmp_path):
 
 def _args(out):
     return argparse.Namespace(participant="P2", recorder="P1", room="R3", room_type="residential", room_role="dataset",
-                              other_people=1, recorder_in_room=True, out=str(out))
+                              layout="two_tables_open_line", other_people=1, recorder_in_room=True, out=str(out))
 
 
 def _record(tmp_path, port=None, ports=None, plan_counts=None, opener=None):
@@ -190,7 +190,8 @@ def test_example_setup_file_is_complete():
 
 
 def test_cli_needs_a_setup_and_an_output_outside_the_repository(tmp_path):
-    common = ["--participant", "P1", "--recorder", "P2", "--room", "R1", "--room-type", "campus", "--other-people", "1"]
+    common = ["--participant", "P1", "--recorder", "P2", "--room", "R1", "--room-type", "campus",
+              "--layout", "two_tables_open_line", "--other-people", "1"]
     with pytest.raises(SystemExit):
         main(common + ["--out", str(tmp_path)])  # no --setup
     with pytest.raises(SystemExit):
@@ -200,3 +201,28 @@ def test_cli_needs_a_setup_and_an_output_outside_the_repository(tmp_path):
 @pytest.mark.skipif(os.name != "nt", reason="drive letters exist only on Windows")
 def test_an_output_folder_on_another_drive_is_outside_the_repository():
     assert _inside(r"Z:\Gestura CSI Recordings", r"C:\repo") is False
+
+
+def test_cli_asks_for_the_table_layout(tmp_path, capsys):
+    common = ["--dry-run", "--auto", "--participant", "P1", "--recorder", "P1", "--room", "R1",
+              "--room-type", "campus", "--other-people", "0", "--out", str(tmp_path)]
+    with pytest.raises(SystemExit):
+        main(common)  # no --layout
+    assert "--layout" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main(common + ["--layout", "two_tables"])
+    assert main(common + ["--layout", "single_table"]) == 0
+    [folder] = (tmp_path / "sessions").iterdir()
+    session = json.loads((folder / "session.json").read_text(encoding="utf-8"))
+    assert session["schema_version"] == "1.2.0"
+    assert session["placement"]["layout"] == "single_table"
+    assert validate_session(folder).passed
+
+
+def test_recorded_session_carries_the_layout_and_passes_the_validator(tmp_path):
+    folder, session, _, _ = _record(tmp_path)
+    assert session["placement"]["layout"] == "two_tables_open_line"
+    saved = json.loads(open(os.path.join(folder, "session.json"), encoding="utf-8").read())
+    assert saved["placement"]["layout"] == "two_tables_open_line"
+    first = json.loads(open(os.path.join(folder, "receivers", "rx1.ndjson"), encoding="utf-8").readline())
+    assert first["schema_version"] == saved["schema_version"] == "1.2.0"

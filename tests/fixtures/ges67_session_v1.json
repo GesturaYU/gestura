@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.1.0",
+  "schema_version": "1.2.0",
   "session_id": "S20261121-090000",
   "recording_date": "2026-11-21",
   "start_time_utc": "2026-11-21T09:00:00Z",
@@ -30,6 +30,7 @@
   ],
   "placement": {
     "description": "synthetic table setup",
+    "layout": "two_tables_open_line",
     "sender_height_m": 0.75,
     "receivers": {
       "rx1": {

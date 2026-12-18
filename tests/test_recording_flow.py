@@ -17,7 +17,7 @@ from gestura.app.collection.trial_plan import make_trial_plan
 
 def _args(out):
     return argparse.Namespace(participant="P2", recorder="P1", room="R3", room_type="residential",
-                              room_role="dataset", other_people=1, recorder_in_room=True, out=str(out))
+                              room_role="dataset", layout="two_tables_open_line", other_people=1, recorder_in_room=True, out=str(out))
 
 
 def _run(tmp_path, failed=None):
