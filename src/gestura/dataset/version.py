@@ -11,7 +11,10 @@ dataset can be checked against it. Sessions that are not used are listed with th
 
 A version holds the sessions of one board setup: sessions recorded with another placement are
 different data, so they go into another version (choose them with `--sessions`). The tool warns
-when the board heights or distances of the sessions differ.
+when the board heights or distances of the sessions differ, and when their table layouts differ
+(GES-99). The table layout of a session is `placement.layout` (schema 1.2.0); for a session of
+schema 1.1.0 it comes from `session-layouts.json` at the dataset root, a private file that maps
+the session_id to its layout. A session with neither is listed with an unknown layout.
 
 The version file, `<dataset root>/versions/<name>.json`, holds session ids and participant and
 room codes, so it stays in the private folder: the tool refuses to write it inside the
@@ -38,8 +41,9 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from gestura.app.collection.flow import FlowConfig
-from gestura.app.collection.session_files import CLASS_LABELS
-from gestura.dataset.validate import ERROR, VERSIONS_DIR, WARNING, _ignored, validate_path
+from gestura.app.collection.session_files import CLASS_LABELS, SESSION_LAYOUTS_FILE
+from gestura.dataset.validate import (ERROR, VERSIONS_DIR, WARNING, _ignored, read_session_layouts,
+                                      session_layout, validate_path)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TOOL = "gestura.dataset.version (GES-85)"
@@ -172,6 +176,16 @@ def mixed_setups(manifest: dict) -> bool:
     return len({_setup(s) for s in manifest["sessions"]}) > 1
 
 
+def mixed_layouts(manifest: dict) -> bool:
+    """True when the known table layouts of the sessions of a version differ (GES-99)."""
+    return len({s.get("layout") for s in manifest["sessions"]} - {None}) > 1
+
+
+def unknown_layouts(manifest: dict) -> int:
+    """Number of sessions of a version whose table layout is not known."""
+    return sum(1 for s in manifest["sessions"] if s.get("layout") is None)
+
+
 def build_version(root, name: str, created_utc: Optional[datetime] = None, sessions=None) -> dict:
     """Validate the sessions under `root`/sessions and return the version (not yet written).
 
@@ -188,6 +202,7 @@ def build_version(root, name: str, created_utc: Optional[datetime] = None, sessi
     if root_errors:
         raise VersionError("the dataset root has errors; fix them first:\n  " + "\n  ".join(root_errors))
     reports, selected = _chosen(result.sessions, root, sessions)
+    layouts, _ = read_session_layouts(root)  # its errors are root errors, refused above
 
     included, excluded = [], []
     for report in reports:
@@ -209,13 +224,16 @@ def build_version(root, name: str, created_utc: Optional[datetime] = None, sessi
             continue
         accepted, failed = _trial_counts(report.session_dir, meta["session_type"])
         files = session_files(report.session_dir)
+        layout = session_layout(report, layouts)
+        layout_source = ("session.json" if report.layout else SESSION_LAYOUTS_FILE if layout else None)
         included.append({
             "session_id": meta["session_id"], "folder": folder, "schema_version": meta["schema_version"],
             "session_type": meta["session_type"], "start_time_utc": meta["start_time_utc"],
             "recording_date": meta["recording_date"], "participant_code": meta["participant_code"],
             "recorder_code": meta.get("recorder_code"), "room_id": meta["room_id"],
             "room_type": meta["room_type"], "room_role": meta["room_role"],
-            "placement": meta["placement"], "validator_warnings": report.count(WARNING),
+            "placement": meta["placement"], "layout": layout, "layout_source": layout_source,
+            "validator_warnings": report.count(WARNING),
             "accepted_trials": accepted, "failed_trials": failed, "packets": packets,
             "files": files, "sha256": session_sha256(files),
         })
@@ -324,23 +342,38 @@ def _metres(value) -> str:
     return f"{value:g} m" if isinstance(value, (int, float)) and not isinstance(value, bool) else "-"
 
 
-def _setup_lines(sessions: List[dict], mixed: bool) -> List[str]:
+def _layout(session: dict) -> str:
+    layout = session.get("layout")
+    if layout is None:
+        return "**unknown**"
+    return f"`{layout}`" + (" (mapping file)" if session.get("layout_source") == SESSION_LAYOUTS_FILE else "")
+
+
+def _setup_lines(manifest: dict) -> List[str]:
+    sessions = manifest["sessions"]
     out = [
         "## Board setup per session",
         "",
-        "Board heights and the distance from the sender, from `placement` in `session.json`; the "
-        "free-text placement description stays in the private version file. A version holds the "
-        "sessions of one setup.",
+        "Table layout, board heights and the distance from the sender, from `placement` in "
+        "`session.json`. The layout of a session recorded before schema 1.2.0 comes from the private "
+        f"`{SESSION_LAYOUTS_FILE}` (marked \"mapping file\"). The free-text placement description "
+        "stays in the private version file. A version holds the sessions of one setup.",
         "",
     ]
-    if mixed:
+    if mixed_layouts(manifest):
+        out += ["**The table layouts differ between the sessions of this version.**", ""]
+    unknown = unknown_layouts(manifest)
+    if unknown:
+        out += [f"**The table layout of {unknown} session{'' if unknown == 1 else 's'} is unknown: "
+                f"add {'it' if unknown == 1 else 'them'} to `{SESSION_LAYOUTS_FILE}`.**", ""]
+    if mixed_setups(manifest):
         out += ["**The board heights or distances differ between the sessions of this version.**", ""]
-    out += ["| Session | Room type | Sender height | Receiver | Receiver height | Distance |",
-            "|---|---|---|---|---|---|"]
+    out += ["| Session | Room type | Layout | Sender height | Receiver | Receiver height | Distance |",
+            "|---|---|---|---|---|---|---|"]
     for i, s in enumerate(sessions, start=1):
         p = s.get("placement") or {}
         for rid, r in sorted((p.get("receivers") or {"-": {}}).items()):
-            out.append(f"| {i} | {s['room_type']} | {_metres(p.get('sender_height_m'))} | {rid} "
+            out.append(f"| {i} | {s['room_type']} | {_layout(s)} | {_metres(p.get('sender_height_m'))} | {rid} "
                        f"| {_metres(r.get('height_m'))} | {_metres(r.get('distance_from_sender_m'))} |")
     return out + [""]
 
@@ -393,7 +426,7 @@ def summary_markdown(manifest: dict) -> str:
         f"Room role: {roles['dataset']} sessions in `dataset` rooms, {roles['final_demo']} in the "
         "`final_demo` room.",
         "",
-        *_setup_lines(sessions, mixed_setups(manifest)),
+        *_setup_lines(manifest),
         "## Accepted samples per class (NFR-04)",
         "",
         "Counted from the trial labels in `trials.csv`; failed trials are left out.",
@@ -444,7 +477,7 @@ def _print_version(manifest: dict, path: Path) -> None:
     print(f"Dataset version {manifest['dataset_version']}: {path}")
     for s in manifest["sessions"]:
         counts = ", ".join(f"{c} {n}" for c, n in s["accepted_trials"].items())
-        print(f"  used       {s['folder']}  ({counts})")
+        print(f"  used       {s['folder']}  ({counts}; layout {s.get('layout') or 'unknown'})")
     for e in manifest["excluded"]:
         print(f"  left out   {e['folder']}: {REASONS[e['reason']]}")
         for d in e["details"]:
@@ -484,6 +517,13 @@ def main(argv=None) -> int:
         else:
             manifest = build_version(root, args.name, sessions=args.sessions)
             _print_version(manifest, write_version(root, manifest))
+            if mixed_layouts(manifest):
+                print("warning: the table layouts differ between the sessions; a version should hold "
+                      "one setup (choose its sessions with --sessions)", file=sys.stderr)
+            unknown = unknown_layouts(manifest)
+            if unknown:
+                print(f"warning: the table layout of {unknown} session(s) is unknown; add them to "
+                      f"{SESSION_LAYOUTS_FILE} at the dataset root", file=sys.stderr)
             if mixed_setups(manifest):
                 print("warning: the board heights or distances differ between the sessions; a version "
                       "should hold one setup (choose its sessions with --sessions)", file=sys.stderr)

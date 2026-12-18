@@ -36,7 +36,8 @@ def write_session(root, participant_code="P1", recorder_code=None, recorder_in_r
     session = new_session(start, participant_code, room_id, "residential", room_role, SETUP,
                           other_people_count=1 if recorder_in_room else 0,
                           recorder_in_room=recorder_in_room, recorder_code=recorder_code,
-                          collection_tool_version="test", session_type=session_type)
+                          collection_tool_version="test", session_type=session_type,
+                          layout="two_tables_open_line")
     folder = session_dir(str(root), session)
     os.makedirs(folder)
     write_session_json(os.path.join(folder, "session.json"), session)
@@ -61,7 +62,7 @@ def test_the_fields_are_read_from_session_json_and_trials_csv(tmp_path):
     assert info == SessionInfo(
         session_id="S20261202-223000", recording_date="2026-12-03",  # local Istanbul date
         participant_code="P2", recorder_code="P3", recorder_in_room=True, room_id="R4",
-        room_role="final_demo", session_type="cued_trials", schema_version="1.1.0",
+        room_role="final_demo", session_type="cued_trials", schema_version="1.2.0",
         trials=((1, "push", False), (2, "slow_wave", False), (3, "fast_wave", False),
                 (4, "no_gesture", False)))
 
@@ -451,7 +452,7 @@ def test_cli_two_participants_pass_and_write_the_json(tmp_path, capsys):
     assert "accepted trials, test: push 1, slow_wave 1, fast_wave 0, no_gesture 1" in printed
 
     report = json.loads(out.read_text(encoding="utf-8"))
-    assert report["schema_versions"] == ["1.1.0"]
+    assert report["schema_versions"] == ["1.2.0"]
     assert report["code_commit"] == "unknown" or re.fullmatch(r"[0-9a-f]{40}(-dirty)?",
                                                               report["code_commit"])
     first, second = report["folds"]

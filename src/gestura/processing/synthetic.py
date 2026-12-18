@@ -79,7 +79,8 @@ def _payload(base, offsets, depth, phase, gain, rng):
 
 def make_synthetic_session(dataset_root, counts=None, rate_hz=90.0, failed=None, drop_ids=(),
                            drop_in_trials=(), restart_in_trials=(), gain_jitter=0.0, seed=0,
-                           start_utc=datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)):
+                           start_utc=datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc),
+                           layout="two_tables_open_line"):
     """Write one synthetic session under `dataset_root`/sessions/ and return its folder.
 
     counts            trials per class, in this order of classes, repeated round robin
@@ -89,6 +90,7 @@ def make_synthetic_session(dataset_root, counts=None, rate_hz=90.0, failed=None,
     restart_in_trials trial ids during whose lead-in the receiver reconnects (gain warm-up)
     gain_jitter       standard deviation of a per-packet factor on all subcarriers (0.09 is
                       about the packet-to-packet level change measured in the GES-80 session)
+    layout            placement.layout of the session (schema 1.2.0, GES-99)
     """
     rng = random.Random(seed)
     counts = counts or DEFAULT_COUNTS
@@ -103,7 +105,7 @@ def make_synthetic_session(dataset_root, counts=None, rate_hz=90.0, failed=None,
     recorder = {"recorder_code": "P2"} if "recorder_code" in inspect.signature(new_session).parameters else {}
     session = new_session(start_utc=start_utc, participant_code="P1", room_id="R1", room_type="campus",
                           room_role="dataset", setup=SETUP, other_people_count=1, recorder_in_room=True,
-                          collection_tool_version="synthetic", **recorder)
+                          collection_tool_version="synthetic", layout=layout, **recorder)
     folder = session_dir(os.fspath(dataset_root), session)
     os.makedirs(os.path.join(folder, "receivers"))
 

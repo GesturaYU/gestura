@@ -4,7 +4,7 @@ With real receivers (one or two), into the private dataset folder outside the re
 
     python -m gestura.app.collection.record_session --setup <room setup>.json \
         --out "<private folder>/Gestura CSI Recordings" --participant P1 --recorder P1 \
-        --room R1 --room-type campus --other-people 0
+        --room R1 --room-type campus --layout two_tables_open_line --other-people 0
 
 The participant records themselves here (--recorder equals --participant, nobody else in the
 room). When another member records from inside the room: --recorder P2 --other-people 1
@@ -13,9 +13,13 @@ room). When another member records from inside the room: --recorder P2 --other-p
 Dry run without boards (test data, written under data/dry_runs/, ignored by git):
 
     python -m gestura.app.collection.record_session --dry-run --participant P1 --recorder P2 \
-        --room R1 --room-type campus --other-people 1 --recorder-in-room
+        --room R1 --room-type campus --layout two_tables_open_line --other-people 1 --recorder-in-room
 
 Add --auto to a dry run to answer every prompt automatically and skip the waiting.
+
+--layout is the table layout (schema 1.2.0, GES-99): two_tables_open_line (each board on its own
+table at the inner edge, open space under the line between them) or single_table. It is asked for
+every session and written to placement.layout in session.json.
 """
 import argparse
 import json
@@ -29,8 +33,8 @@ from gestura.acquisition.reader.reader import LinkConfig, ReceiverSpec, SessionS
 from gestura.app.collection.alignment import check_alignment
 from gestura.app.collection.flow import (AutoUI, ConsoleUI, FakeClock, FlowConfig, FlowError,
                                          RealClock, run_signal_check, run_trials, wait_for_warmup)
-from gestura.app.collection.session_files import (new_session, session_dir, to_rfc3339,
-                                                  write_session_json, write_trials_csv)
+from gestura.app.collection.session_files import (TABLE_LAYOUTS, new_session, session_dir,
+                                                  to_rfc3339, write_session_json, write_trials_csv)
 from gestura.app.collection.sources import ReaderSource, SyntheticSource
 from gestura.app.collection.trial_plan import make_trial_plan
 
@@ -136,7 +140,7 @@ def record(args, clock, ui, beep, cfg, plan=None, setup=None, make_source=None, 
     version = version or f"dry-run {tool_version()}"
     session = new_session(clock.utc_now(), args.participant, args.room, args.room_type,
                           args.room_role, setup, args.other_people, args.recorder_in_room,
-                          args.recorder, version)
+                          args.recorder, version, layout=args.layout)
     folder = session_dir(args.out, session)
     receiver_ids = [r["receiver_id"] for r in session["receivers"]]
     if make_source is None:
@@ -199,6 +203,9 @@ def main(argv=None):
     p.add_argument("--room", required=True, help="R1, R2, ... from the private room list")
     p.add_argument("--room-type", required=True, choices=["residential", "campus"])
     p.add_argument("--room-role", default="dataset", choices=["dataset", "final_demo"])
+    p.add_argument("--layout", required=True, choices=list(TABLE_LAYOUTS),
+                   help="table layout: two_tables_open_line (each board on its own table, open space "
+                        "under the line between them) or single_table")
     p.add_argument("--other-people", type=int, required=True,
                    help="people in the room besides the participant, recorder included")
     p.add_argument("--recorder-in-room", action="store_true")

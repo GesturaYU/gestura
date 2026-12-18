@@ -11,7 +11,19 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-SCHEMA_VERSION = "1.1.0"
+SCHEMA_VERSION = "1.2.0"
+# Earlier schema versions that the validator and the dataset tools still read. Schema 1.1.0 has
+# no placement.layout; the layout of such a session comes from the private mapping file
+# (SESSION_LAYOUTS_FILE).
+READABLE_SCHEMA_VERSIONS = ("1.1.0", SCHEMA_VERSION)
+
+# placement.layout (schema 1.2.0, GES-99): how the boards stand. two_tables_open_line: each board
+# on its own table at the inner edge, with open space under the line between them (GES-98).
+# single_table: both boards on one table.
+TABLE_LAYOUTS = ("two_tables_open_line", "single_table")
+# Private file at the dataset root that maps the session_id of a session recorded before schema
+# 1.2.0 to its layout: {"S20261212-101500": "two_tables_open_line"}.
+SESSION_LAYOUTS_FILE = "session-layouts.json"
 
 TRIALS_COLUMNS = [
     "session_id", "trial_id", "class_label",
@@ -78,8 +90,9 @@ def session_dir(dataset_root, session):
 
 def new_session(start_utc, participant_code, room_id, room_type, room_role, setup,
                 other_people_count, recorder_in_room, recorder_code, collection_tool_version,
-                session_type="cued_trials"):
-    """Build session.json before capture. `setup` holds sender, receivers and placement."""
+                layout, session_type="cued_trials"):
+    """Build session.json before capture. `setup` holds sender, receivers and placement;
+    `layout` (one of TABLE_LAYOUTS) is written to placement.layout."""
     if not re.fullmatch(r"P[1-5]", participant_code):
         raise ValueError(f"participant_code must be P1-P5, got {participant_code!r}")
     if not re.fullmatch(r"P[1-5]", recorder_code):
@@ -98,6 +111,20 @@ def new_session(start_utc, participant_code, room_id, room_type, room_role, setu
         raise ValueError("room_role must be dataset or final_demo")
     if other_people_count < 0 or (recorder_in_room and other_people_count < 1):
         raise ValueError("other_people_count must count the recorder when the recorder is in the room")
+    if layout not in TABLE_LAYOUTS:
+        raise ValueError(f"layout must be one of {', '.join(TABLE_LAYOUTS)}, got {layout!r}")
+    given = setup["placement"].get("layout")
+    if given is not None and given != layout:
+        raise ValueError(f"the setup file gives placement.layout {given!r}, but the session is "
+                         f"recorded as {layout!r}")
+    # layout goes right after description; the setup's own keys are kept as they are.
+    placement = {}
+    for key, value in setup["placement"].items():
+        if key != "layout":
+            placement[key] = value
+        if key == "description":
+            placement["layout"] = layout
+    placement.setdefault("layout", layout)
     receiver_ids = [r["receiver_id"] for r in setup["receivers"]]
     return {
         "schema_version": SCHEMA_VERSION,
@@ -112,7 +139,7 @@ def new_session(start_utc, participant_code, room_id, room_type, room_role, setu
         "session_type": session_type,
         "sender": setup["sender"],
         "receivers": setup["receivers"],
-        "placement": setup["placement"],
+        "placement": placement,
         "other_people_present": other_people_count > 0,
         "other_people_count": other_people_count,
         "recorder_in_room": recorder_in_room,

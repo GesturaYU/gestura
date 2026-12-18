@@ -1,9 +1,11 @@
 """Validate recorded sessions against the CSI session contract (GES-72).
 
 Checks one session directory, or every session of a dataset root, against
-docs/csi-session-contract-v1.md (schema 1.1.0), Sections 2 and 3: the directory layout,
-session.json, trials.csv, receivers/<receiver_id>.ndjson and events.ndjson. Each finding names
-the file, the line or field, and what is wrong.
+docs/csi-session-contract-v1.md (schema 1.2.0; sessions of schema 1.1.0 are still read),
+Sections 2 and 3: the directory layout, session.json, trials.csv, receivers/<receiver_id>.ndjson
+and events.ndjson. For a dataset root it also checks the private session-layouts.json, which
+gives the table layout of sessions recorded before schema 1.2.0 (GES-99). Each finding names the
+file, the line or field, and what is wrong.
 
     python -m gestura.dataset.validate data/dry_runs
     python -m gestura.dataset.validate <dataset root>/sessions/2026-11-21_S20261121-090000
@@ -27,8 +29,8 @@ from typing import Dict, List, Optional, Tuple
 from gestura.acquisition.reader import wire
 from gestura.app.collection.flow import FlowConfig
 from gestura.app.collection.session_files import (
-    CLASS_LABELS, FAILED_REASONS, PACKET_METRIC_KEYS, SCHEMA_VERSION, SESSION_KEYS,
-    TRIALS_COLUMNS, make_session_id, recording_date,
+    CLASS_LABELS, FAILED_REASONS, PACKET_METRIC_KEYS, READABLE_SCHEMA_VERSIONS, SCHEMA_VERSION,
+    SESSION_KEYS, SESSION_LAYOUTS_FILE, TABLE_LAYOUTS, TRIALS_COLUMNS, make_session_id, recording_date,
 )
 from gestura.app.collection.trial_plan import CLASS_COUNTS
 
@@ -97,6 +99,8 @@ class SessionReport:
     findings: List[Finding] = field(default_factory=list)
     session_id: Optional[str] = None
     dry_run: bool = False
+    schema_version: Optional[str] = None
+    layout: Optional[str] = None  # placement.layout as written in session.json, if any
 
     def count(self, level: str) -> int:
         return sum(1 for f in self.findings if f.level == level)
@@ -194,9 +198,9 @@ def _check_session_json(c: _Checker, s: dict, dry_run: bool) -> List[str]:
             c.add(WARNING, P, f"not a key of contract {SCHEMA_VERSION}; do not store names or other "
                               "identifying data in session.json", key)
 
-    if "schema_version" in s and s["schema_version"] != SCHEMA_VERSION:
-        c.add(ERROR, P, f"is {s['schema_version']!r}; this validator checks schema {SCHEMA_VERSION}",
-              "schema_version")
+    if "schema_version" in s and s["schema_version"] not in READABLE_SCHEMA_VERSIONS:
+        c.add(ERROR, P, f"is {s['schema_version']!r}; this validator checks schema "
+                        f"{' and '.join(READABLE_SCHEMA_VERSIONS)}", "schema_version")
 
     start = parse_utc(s.get("start_time_utc"))
     if "start_time_utc" in s and start is None:
@@ -336,6 +340,7 @@ def _check_placement(c: _Checker, s: dict, receiver_ids: List[str]) -> None:
     for key in ("description", "sender_height_m", "receivers"):
         if key not in pl:
             c.add(ERROR, P, "required key is missing", f"placement.{key}")
+    _check_table_layout(c, s.get("schema_version"), pl)
     if "description" in pl and not _nonempty_str(pl["description"]):
         c.add(ERROR, P, "must be a short coded description (no address)", "placement.description")
     if "sender_height_m" in pl and not (_is_number(pl["sender_height_m"]) and pl["sender_height_m"] >= 0):
@@ -370,6 +375,22 @@ def _check_placement(c: _Checker, s: dict, receiver_ids: List[str]) -> None:
         if "antenna_orientation" in p and not (o == "facing_sender" or (isinstance(o, str) and o.startswith("other"))):
             c.add(ERROR, P, f"must be facing_sender, or other with a short note, got {o!r}",
                   f"{name}.antenna_orientation")
+
+
+def _check_table_layout(c: _Checker, schema, pl: dict) -> None:
+    """placement.layout (schema 1.2.0, GES-99): required from 1.2.0 on. A session of schema 1.1.0
+    has no layout; its layout is given in the private session-layouts.json."""
+    P, name = "session.json", "placement.layout"
+    if "layout" not in pl:
+        if schema == SCHEMA_VERSION:
+            c.add(ERROR, P, f"required key is missing (schema {SCHEMA_VERSION}); one of "
+                            f"{', '.join(TABLE_LAYOUTS)}", name)
+        return
+    if schema != SCHEMA_VERSION and schema in READABLE_SCHEMA_VERSIONS:
+        c.add(WARNING, P, f"not a key of schema {schema}; the layout of a {schema} session is given "
+                          f"in {SESSION_LAYOUTS_FILE} at the dataset root", name)
+    if pl["layout"] not in TABLE_LAYOUTS:
+        c.add(ERROR, P, f"is {pl['layout']!r}, not one of {', '.join(TABLE_LAYOUTS)}", name)
 
 
 def _check_people(c: _Checker, s: dict) -> None:
@@ -633,8 +654,11 @@ def _check_trials(c: _Checker, path: Path, s: dict) -> List[_Trial]:
 
 
 # -- receivers/<rid>.ndjson ---------------------------------------------------------------------
-def _check_receiver_stream(c: _Checker, path: Path, rid: str, receiver: Optional[dict]) -> List[int]:
-    """Check every accepted record; return the host_monotonic_ns values in file order."""
+def _check_receiver_stream(c: _Checker, path: Path, rid: str, receiver: Optional[dict],
+                           schema: str = SCHEMA_VERSION) -> List[int]:
+    """Check every accepted record; return the host_monotonic_ns values in file order.
+
+    schema: the schema version of the session; every record carries the same version."""
     P = f"receivers/{rid}.ndjson"
     times: List[int] = []
     link = {}
@@ -663,8 +687,9 @@ def _check_receiver_stream(c: _Checker, path: Path, rid: str, receiver: Optional
             if missing:
                 c.add(ERROR, P, f"record is missing {', '.join(missing)} (contract Section 2)", location=loc)
                 continue
-            if r["schema_version"] != SCHEMA_VERSION:
-                c.add(ERROR, P, f"is {r['schema_version']!r}, expected {SCHEMA_VERSION}", "schema_version", loc)
+            if r["schema_version"] != schema:
+                c.add(ERROR, P, f"is {r['schema_version']!r}, expected {schema} as in session.json",
+                      "schema_version", loc)
             if r["receiver_id"] != rid:
                 c.add(ERROR, P, f"is {r['receiver_id']!r} in the file of {rid}", "receiver_id", loc)
             if parse_utc(r["host_time_utc"]) is None:
@@ -808,6 +833,10 @@ def validate_session(session_dir) -> SessionReport:
     version = s.get("collection_tool_version")
     report.dry_run = isinstance(version, str) and version.startswith("dry-run")
     report.session_id = s.get("session_id") if isinstance(s.get("session_id"), str) else None
+    report.schema_version = s.get("schema_version") if isinstance(s.get("schema_version"), str) else None
+    placement = s.get("placement")
+    if isinstance(placement, dict) and placement.get("layout") in TABLE_LAYOUTS:
+        report.layout = placement["layout"]
     if report.dry_run:
         c.add(INFO, "session.json", "dry run: test data, not a participant recording", "collection_tool_version")
 
@@ -818,11 +847,12 @@ def validate_session(session_dir) -> SessionReport:
     if s.get("session_type") == "cued_trials" and (session_dir / "trials.csv").is_file():
         trials = _check_trials(c, session_dir / "trials.csv", s)
     receivers = {r.get("receiver_id"): r for r in s.get("receivers") or [] if isinstance(r, dict)}
+    schema = s.get("schema_version") if s.get("schema_version") in READABLE_SCHEMA_VERSIONS else SCHEMA_VERSION
     streams = {}
     for rid in receiver_ids:
         rx = session_dir / "receivers" / f"{rid}.ndjson"
         if rx.is_file():
-            streams[rid] = _check_receiver_stream(c, rx, rid, receivers.get(rid))
+            streams[rid] = _check_receiver_stream(c, rx, rid, receivers.get(rid), schema)
     gaps: Dict[str, List[Tuple[int, float]]] = {}
     if (session_dir / "events.ndjson").is_file():
         gaps = _check_events(c, session_dir / "events.ndjson", receiver_ids)
@@ -846,10 +876,13 @@ def validate_path(path) -> Optional[ValidationResult]:
         for entry in sorted(path.iterdir()):
             if entry.name == VERSIONS_DIR and entry.is_dir():
                 continue
+            if entry.name == SESSION_LAYOUTS_FILE and entry.is_file():
+                continue
             if entry.name != "sessions" and not _ignored(entry):
                 result.findings.append(Finding(WARNING, entry.name, "", "", "not part of the dataset layout "
-                                       f"(contract Section 3: <root>/sessions/<date>_<session_id>/ and "
-                                       f"<root>/{VERSIONS_DIR}/); {CONSENT_NOTE}"))
+                                       f"(contract Section 3: <root>/sessions/<date>_<session_id>/, "
+                                       f"<root>/{VERSIONS_DIR}/ and <root>/{SESSION_LAYOUTS_FILE}); "
+                                       f"{CONSENT_NOTE}"))
     elif path.name == "sessions" and path.is_dir():
         sessions_dir = path
     else:
@@ -870,7 +903,64 @@ def validate_path(path) -> Optional[ValidationResult]:
         if n > 1:
             result.findings.append(Finding(ERROR, "sessions", "", "session_id",
                                            f"{sid} is used by {n} session directories"))
+    if sessions_dir.parent == path:
+        result.findings.extend(_check_session_layouts(path, result.sessions))
     return result
+
+
+def read_session_layouts(root) -> Tuple[Dict[str, str], List[Finding]]:
+    """Read the private <root>/session-layouts.json (GES-99).
+
+    It maps the session_id of a session recorded before schema 1.2.0, which has no
+    placement.layout, to its table layout: {"S20261212-101500": "two_tables_open_line"}.
+    Return the valid entries and the findings about the file; a missing file is no finding.
+    """
+    path = Path(root) / SESSION_LAYOUTS_FILE
+    P = SESSION_LAYOUTS_FILE
+    if not path.is_file():
+        return {}, []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:  # ValueError covers bad JSON and bytes that are not UTF-8
+        return {}, [Finding(ERROR, P, "", "", f"cannot be read as JSON ({e})")]
+    if not isinstance(data, dict):
+        return {}, [Finding(ERROR, P, "", "", 'must be one JSON object such as '
+                                              '{"S20261212-101500": "two_tables_open_line"}')]
+    layouts, findings = {}, []
+    for sid, layout in data.items():
+        if not _SESSION_ID_RE.fullmatch(sid):
+            findings.append(Finding(ERROR, P, "", sid, "is not a session_id S<YYYYMMDD>-<HHMMSS>"))
+        elif layout not in TABLE_LAYOUTS:
+            findings.append(Finding(ERROR, P, "", sid, f"layout is {layout!r}, not one of {', '.join(TABLE_LAYOUTS)}"))
+        else:
+            layouts[sid] = layout
+    return layouts, findings
+
+
+def session_layout(report: SessionReport, layouts: Dict[str, str]) -> Optional[str]:
+    """The table layout of a session: placement.layout, otherwise the entry of
+    session-layouts.json; None when neither gives one."""
+    return report.layout or layouts.get(report.session_id)
+
+
+def _check_session_layouts(root: Path, sessions: List[SessionReport]) -> List[Finding]:
+    """Check session-layouts.json against the sessions of the dataset root."""
+    layouts, findings = read_session_layouts(root)
+    P = SESSION_LAYOUTS_FILE
+    by_id = {r.session_id: r for r in sessions if r.session_id}
+    for sid, layout in sorted(layouts.items()):
+        report = by_id.get(sid)
+        if report is None:
+            findings.append(Finding(WARNING, P, "", sid, "no session under sessions/ has this session_id"))
+        elif report.layout is not None and report.layout != layout:
+            findings.append(Finding(ERROR, P, "", sid, f"gives {layout!r}, but placement.layout in its "
+                                                       f"session.json is {report.layout!r}"))
+    for report in sessions:
+        if report.session_id and not report.dry_run and session_layout(report, layouts) is None:
+            findings.append(Finding(INFO, P, "", report.session_id,
+                                    f"schema {report.schema_version} session with no table layout; "
+                                    f"add it to {SESSION_LAYOUTS_FILE} at the dataset root"))
+    return findings
 
 
 def main(argv=None) -> int:
