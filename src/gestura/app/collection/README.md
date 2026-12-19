@@ -39,10 +39,12 @@ Use Python 3.13 or newer on Windows: Python 3.12 gives host timestamps in about 
 
 1. Copy `recording-setup.example.json` to the private folder and fill it in for the room: the
    USB serial numbers (`python -m gestura.acquisition.reader --list-ports`), the firmware commits
-   and the coded placement. Channel and bandwidth are taken from `link`. The example holds the
-   Sprint 6 two-table setup of the recording procedure (Section 6): layout `two_tables_open_line`,
-   boards 1.0 m apart and 0.45 m above the floor. `placement.layout` in the setup file is optional;
-   when it is given, it must match `--layout`.
+   and the coded placement. Channel and bandwidth are taken from `link`. The example has the
+   Sprint 6 layout `two_tables_open_line` (recording procedure, Section 6). The distance and the
+   heights are `null` on purpose: measure them with a tape (distance about 1 m between the PCB
+   antennas; both boards at the same height, the height of your tables, from the floor to the
+   antenna) and enter the measured values. The tool refuses a setup file in which one is missing.
+   `placement.layout` in the setup file is optional; when it is given, it must match `--layout`.
 2. Connect the receiver(s) and power the sender, then run, from the repository root:
 
 ```

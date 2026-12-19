@@ -73,6 +73,8 @@ def _setup(tmp_path):
     data = json.loads(open(EXAMPLE_SETUP, encoding="utf-8").read())
     data["sender"]["firmware_commit"] = "abc1234"
     data["receivers"][0].update(usb_serial_number=SERIAL, firmware_commit="abc1234")
+    data["placement"]["sender_height_m"] = 0.72
+    data["placement"]["receivers"]["rx1"].update(distance_from_sender_m=1.02, height_m=0.72)
     data["placement"]["description"] = "test room, synthetic receiver"
     path = tmp_path / "setup.json"
     path.write_text(json.dumps(data), encoding="utf-8")
@@ -182,8 +184,20 @@ def test_reader_events_are_shown_to_the_recorder(tmp_path):
     assert [e.kind for e in source.poll()] == ["header"]  # warm-up starts again after a reconnect
 
 
-def test_example_setup_file_is_complete():
-    setup, specs, link = load_setup(EXAMPLE_SETUP)
+def test_example_setup_file_is_complete_once_the_placement_is_measured(tmp_path):
+    with pytest.raises(ValueError, match="placement lacks sender_height_m"):
+        load_setup(EXAMPLE_SETUP)  # no ready-made height or distance: it must be measured
+    with open(EXAMPLE_SETUP, encoding="utf-8") as f:
+        data = json.load(f)
+    data["placement"]["sender_height_m"] = 0.72
+    path = tmp_path / "setup.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="rx1 lacks distance_from_sender_m, height_m"):
+        load_setup(path)
+    data["placement"]["receivers"]["rx1"].update(distance_from_sender_m=1.02, height_m=0.72)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    setup, specs, link = load_setup(path)
+    assert setup["placement"]["layout"] == "two_tables_open_line"
     assert [s.receiver_id for s in specs] == ["rx1"]
     assert setup["sender"]["channel"] == link.channel == 11
     assert setup["receivers"][0]["bandwidth_mhz"] == 20
