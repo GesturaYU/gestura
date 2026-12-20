@@ -7,9 +7,10 @@
   ],
   "placement": {
     "description": "<coded description, no address>",
-    "sender_height_m": 0.75,
+    "layout": "two_tables_open_line",
+    "sender_height_m": null,
     "receivers": {
-      "rx1": {"distance_from_sender_m": 1.0, "height_m": 0.75, "antenna_orientation": "facing_sender"}
+      "rx1": {"distance_from_sender_m": null, "height_m": null, "antenna_orientation": "facing_sender"}
     }
   }
 }

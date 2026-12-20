@@ -28,7 +28,7 @@ def _session(**kw):
     args = dict(start_utc=datetime(2026, 11, 21, 9, 0, 0, tzinfo=timezone.utc),
                 participant_code="P1", room_id="R1", room_type="campus", room_role="dataset",
                 setup=SETUP, other_people_count=1, recorder_in_room=True, recorder_code="P2",
-                collection_tool_version="test")
+                collection_tool_version="test", layout="two_tables_open_line")
     args.update(kw)
     return new_session(**args)
 
@@ -110,3 +110,33 @@ def test_trials_csv_has_the_contract_columns_in_order(tmp_path):
 def test_invalid_trials_are_rejected(kw):
     with pytest.raises(ValueError):
         _trial(**kw).as_row()
+
+
+# -- table layout (schema 1.2.0, GES-99) ----------------------------------------------------------
+def test_layout_is_written_to_the_placement():
+    from gestura.acquisition.reader import wire
+    from gestura.app.collection.session_files import SCHEMA_VERSION
+    s = _session(layout="single_table")
+    assert s["schema_version"] == SCHEMA_VERSION == wire.SCHEMA_VERSION == "1.2.0"
+    assert s["placement"]["layout"] == "single_table"
+    assert list(s["placement"])[:2] == ["description", "layout"]
+    assert "layout" not in SETUP["placement"]  # the setup is not changed
+
+
+@pytest.mark.parametrize("layout", ["", None, "two_tables", "Single_Table"])
+def test_unknown_layout_is_rejected(layout):
+    with pytest.raises(ValueError, match="layout must be one of two_tables_open_line, single_table"):
+        _session(layout=layout)
+
+
+def test_layout_in_the_setup_file_must_match_the_session():
+    setup = {**SETUP, "placement": {**SETUP["placement"], "layout": "single_table"}}
+    assert _session(setup=setup, layout="single_table")["placement"]["layout"] == "single_table"
+    with pytest.raises(ValueError, match="setup file gives placement.layout 'single_table'"):
+        _session(setup=setup, layout="two_tables_open_line")
+
+
+def test_layout_keeps_the_other_placement_keys_as_they_are():
+    placement = {k: v for k, v in SETUP["placement"].items() if k != "description"}
+    s = _session(setup={**SETUP, "placement": placement})
+    assert s["placement"] == {"layout": "two_tables_open_line", **placement}  # no description added
