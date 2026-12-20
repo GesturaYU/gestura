@@ -47,6 +47,7 @@ PACKET_METRIC_KEYS = [
     "estimated_loss_percent",
 ]
 
+SESSION_TYPES = ("cued_trials", "continuous_no_gesture")
 CLASS_LABELS = ("push", "slow_wave", "fast_wave", "no_gesture")
 FAILED_REASONS = ("cue_missed", "hand_not_through_line", "wrong_gesture", "other")
 
@@ -100,6 +101,8 @@ def new_session(start_utc, participant_code, room_id, room_type, room_role, setu
     if recorder_code == participant_code and recorder_in_room:
         raise ValueError("the participant records the session, so the recorder is not another person "
                          "in the room (recorder_in_room must be false)")
+    if session_type not in SESSION_TYPES:
+        raise ValueError(f"session_type must be one of {', '.join(SESSION_TYPES)}, got {session_type!r}")
     if session_type == "continuous_no_gesture" and recorder_code != participant_code:
         raise ValueError("a continuous recording is made by the participant, so recorder_code must "
                          "equal participant_code")

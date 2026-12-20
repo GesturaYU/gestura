@@ -1,4 +1,4 @@
-"""Record one cued-trial session (GES-71, real receivers GES-80).
+"""Record one session: cued trials (GES-71, real receivers GES-80) or a continuous recording.
 
 With real receivers (one or two), into the private dataset folder outside the repository:
 
@@ -17,6 +17,10 @@ Dry run without boards (test data, written under data/dry_runs/, ignored by git)
 
 Add --auto to a dry run to answer every prompt automatically and skip the waiting.
 
+Continuous recording (10 minutes of everyday activity, no trials, no cues; used only to count
+unintended triggers): add --session-type continuous_no_gesture. The participant makes this
+recording, so --recorder is the same code as --participant.
+
 --layout is the table layout (schema 1.2.0, GES-99): two_tables_open_line (each board on its own
 table at the inner edge, open space under the line between them) or single_table. It is asked for
 every session and written to placement.layout in session.json.
@@ -30,11 +34,13 @@ import sys
 from datetime import datetime, timezone
 
 from gestura.acquisition.reader.reader import LinkConfig, ReceiverSpec, SessionStartError
-from gestura.app.collection.alignment import check_alignment
+from gestura.app.collection.alignment import check_alignment, packet_gaps
 from gestura.app.collection.flow import (AutoUI, ConsoleUI, FakeClock, FlowConfig, FlowError,
-                                         RealClock, run_signal_check, run_trials, wait_for_warmup)
-from gestura.app.collection.session_files import (TABLE_LAYOUTS, new_session, session_dir,
-                                                  to_rfc3339, write_session_json, write_trials_csv)
+                                         RealClock, run_continuous, run_signal_check, run_trials,
+                                         wait_for_warmup)
+from gestura.app.collection.session_files import (SESSION_TYPES, TABLE_LAYOUTS, new_session,
+                                                  session_dir, to_rfc3339, write_session_json,
+                                                  write_trials_csv)
 from gestura.app.collection.sources import ReaderSource, SyntheticSource
 from gestura.app.collection.trial_plan import make_trial_plan
 
@@ -56,6 +62,7 @@ SYNTHETIC_SETUP = {
                                         "antenna_orientation": "facing_sender"}}},
 }
 
+CONTINUOUS = "continuous_no_gesture"
 BANDWIDTH_MHZ = {0: 20, 1: 40}  # raw wire `bandwidth` -> bandwidth_mhz in session.json
 
 
@@ -132,6 +139,9 @@ def _inside(path, root):
 def record(args, clock, ui, beep, cfg, plan=None, setup=None, make_source=None, version=None):
     """Run one session and return (session folder, session dict, trials, packet events).
 
+    A continuous_no_gesture session (args.session_type) has no trials and no trials.csv; the
+    returned list of trials is then empty.
+
     Without `make_source` it is a dry run with synthetic receivers. `make_source(folder)` returns
     a source for real receivers (ReaderSource): its receivers are checked before the session
     folder is created, and its packet metrics are written to session.json at the end.
@@ -140,7 +150,8 @@ def record(args, clock, ui, beep, cfg, plan=None, setup=None, make_source=None, 
     version = version or f"dry-run {tool_version()}"
     session = new_session(clock.utc_now(), args.participant, args.room, args.room_type,
                           args.room_role, setup, args.other_people, args.recorder_in_room,
-                          args.recorder, version, layout=args.layout)
+                          args.recorder, version, layout=args.layout,
+                          session_type=args.session_type)
     folder = session_dir(args.out, session)
     receiver_ids = [r["receiver_id"] for r in session["receivers"]]
     if make_source is None:
@@ -172,10 +183,15 @@ def record(args, clock, ui, beep, cfg, plan=None, setup=None, make_source=None, 
         write_session_json(json_path, session)
         if not session["signal_check"]["passed"]:
             raise FlowError(f"Signal check failed: {session['signal_check']['receivers']}")
-        ui.show("Signal check passed. Trials start now.")
-        plan = plan or make_trial_plan()
-        trials = run_trials(plan, session["session_id"], source, clock, ui, beep, cfg, log,
-                            on_trial=lambda done: write_trials_csv(trials_path, done))
+        if session["session_type"] == CONTINUOUS:
+            ui.show(f"Signal check passed. Recording {cfg.continuous_s / 60:g} minutes now: normal "
+                    "everyday activity, no push or wave gestures. A long beep marks the end.")
+            run_continuous(source, clock, ui, beep, cfg, log)
+        else:
+            ui.show("Signal check passed. Trials start now.")
+            plan = plan or make_trial_plan()
+            trials = run_trials(plan, session["session_id"], source, clock, ui, beep, cfg, log,
+                                on_trial=lambda done: write_trials_csv(trials_path, done))
     finally:
         source.stop()
         log.extend(source.poll())
@@ -184,6 +200,10 @@ def record(args, clock, ui, beep, cfg, plan=None, setup=None, make_source=None, 
             session["packet_metrics"] = source.packet_metrics()  # final: provisional false
         write_session_json(json_path, session)
     return folder, session, trials, log
+
+
+INCOMPLETE = (" The continuous recording is not complete: if a session folder was created, do not "
+              "add it to the dataset; record the 10 minutes again.")
 
 
 def _check_python():
@@ -197,6 +217,9 @@ def main(argv=None):
     p.add_argument("--dry-run", action="store_true", help="use synthetic receivers (test data)")
     p.add_argument("--auto", action="store_true", help="no prompts, no waiting (dry run only)")
     p.add_argument("--setup", help="room setup file: link, sender, receivers, placement (real receivers)")
+    p.add_argument("--session-type", default="cued_trials", choices=list(SESSION_TYPES),
+                   help="cued_trials (default): 50 scripted trials; continuous_no_gesture: 10 minutes "
+                        "of everyday activity without trials")
     p.add_argument("--participant", required=True, help="P1-P5")
     p.add_argument("--recorder", required=True,
                    help="P1-P5 of the member who runs the recording (the participant's own code if they record themselves)")
@@ -212,6 +235,10 @@ def main(argv=None):
     p.add_argument("--out", help="dataset root; a dry run defaults to data/dry_runs, a real session "
                                  "needs the private storage folder outside the repository")
     args = p.parse_args(argv)
+
+    continuous = args.session_type == CONTINUOUS
+    if continuous and args.recorder != args.participant:
+        p.error("a continuous recording is made by the participant: --recorder must equal --participant")
 
     cfg = FlowConfig()
     setup = make_source = version = None
@@ -243,7 +270,8 @@ def main(argv=None):
         clock, ui = RealClock(), ConsoleUI()
     if not args.dry_run:
         def make_source(folder):
-            return ReaderSource(folder, specs, link, notify=ui.show)
+            options = {"notice_hint": ""} if continuous else {}  # no trials to mark as failed
+            return ReaderSource(folder, specs, link, notify=ui.show, **options)
 
     try:
         folder, session, trials, log = record(args, clock, ui, beep, cfg, setup=setup,
@@ -253,14 +281,16 @@ def main(argv=None):
     except ModuleNotFoundError as e:
         sys.exit(f"{e.name} is not installed; run: python -m pip install -r requirements.txt")
     except (FlowError, ValueError) as e:
-        sys.exit(f"Stopped: {e}")
+        sys.exit(f"Stopped: {e}" + (INCOMPLETE if continuous else ""))
     except KeyboardInterrupt:
-        sys.exit("Stopped by the recorder; the trials so far are kept.")
+        sys.exit("Stopped by the recorder" + (f".{INCOMPLETE}" if continuous
+                                              else "; the trials so far are kept."))
     return report(args, folder, session, trials, log)
 
 
 def report(args, folder, session, trials, log):
-    """Print the session summary, the alignment check and, for real receivers, the validator."""
+    """Print the session summary, the alignment check (for a continuous recording: the pauses in the
+    packet stream) and, for real receivers, the validator."""
     receiver_ids = [r["receiver_id"] for r in session["receivers"]]
     if args.dry_run:
         print(f"\nDRY RUN (test data, not a participant recording): {folder}")
@@ -273,11 +303,18 @@ def report(args, folder, session, trials, log):
             print(f"{rid}: {m['measured_packet_rate_hz']} packets/s, loss {m['estimated_loss_percent']} % "
                   f"({m['missing_ids']} of {m['expected_ids']} ids missing), disconnects "
                   f"{len(m['disconnect_intervals'])}, sender restarts {m['sender_restarts']}")
-    print(f"{len(trials)} trials, {sum(t.failed for t in trials)} marked failed.")
-    problems = check_alignment(trials, log, receiver_ids, rate)
-    print("Label/timestamp alignment: " + ("OK" if not problems else "PROBLEMS"))
-    for line in problems:
-        print("  " + line)
+    problems = []
+    if session["session_type"] == CONTINUOUS:
+        print("Continuous recording complete, no trials.")
+        for rid, gaps in packet_gaps(log, receiver_ids).items():
+            print(f"{rid}: {len(gaps)} pauses of 1 s or longer without packets"
+                  + (f", {sum(gaps):.1f} s in total" if gaps else ""))
+    else:
+        print(f"{len(trials)} trials, {sum(t.failed for t in trials)} marked failed.")
+        problems = check_alignment(trials, log, receiver_ids, rate)
+        print("Label/timestamp alignment: " + ("OK" if not problems else "PROBLEMS"))
+        for line in problems:
+            print("  " + line)
     ok = not problems
     if not args.dry_run:
         from gestura.dataset.validate import ERROR, validate_session

@@ -20,7 +20,7 @@ from gestura.app.collection.flow import AutoUI, FlowConfig, FlowError, RealClock
 from gestura.app.collection.record_session import (REPO_ROOT, _inside, load_setup, main, record)
 from gestura.app.collection.sources import ReaderSource
 from gestura.app.collection.trial_plan import make_trial_plan
-from gestura.dataset.validate import validate_session
+from gestura.dataset.validate import WARNING, validate_session
 
 SERIAL = "TEST-B2"
 RATE_HZ = 120.0
@@ -83,7 +83,8 @@ def _setup(tmp_path):
 
 def _args(out):
     return argparse.Namespace(participant="P2", recorder="P1", room="R3", room_type="residential", room_role="dataset",
-                              layout="two_tables_open_line", other_people=1, recorder_in_room=True, out=str(out))
+                              layout="two_tables_open_line", other_people=1, recorder_in_room=True, out=str(out),
+                              session_type="cued_trials")
 
 
 def _record(tmp_path, port=None, ports=None, plan_counts=None, opener=None):
@@ -240,3 +241,68 @@ def test_recorded_session_carries_the_layout_and_passes_the_validator(tmp_path):
     assert saved["placement"]["layout"] == "two_tables_open_line"
     first = json.loads(open(os.path.join(folder, "receivers", "rx1.ndjson"), encoding="utf-8").readline())
     assert first["schema_version"] == saved["schema_version"] == "1.2.0"
+
+
+# -- continuous recording ------------------------------------------------------------------------
+def _continuous_args(out):
+    args = _args(out)
+    args.session_type = "continuous_no_gesture"
+    args.recorder, args.other_people, args.recorder_in_room = "P2", 0, False
+    return args
+
+
+def test_a_continuous_session_has_no_trials_and_passes_the_validator(tmp_path):
+    setup, specs, link = load_setup(_setup(tmp_path))
+    port = FeedPort()
+    cfg = FlowConfig(signal_check_s=0.5, warmup_timeout_s=5, continuous_s=1.0)
+    try:
+        folder, session, trials, _ = record(
+            _continuous_args(tmp_path / "dataset"), RealClock(), AutoUI(), lambda f, ms: None, cfg, setup=setup,
+            make_source=lambda f: ReaderSource(f, specs, link, resolver=lambda: {SERIAL: ["COM9"]},
+                                               opener=lambda device: port), version="test abc1234")
+    finally:
+        port.close()
+    assert trials == []
+    assert sorted(os.listdir(folder)) == ["events.ndjson", "receivers", "session.json"]
+    saved = json.loads(open(os.path.join(folder, "session.json"), encoding="utf-8").read())
+    assert saved["session_type"] == "continuous_no_gesture"
+    assert saved["recorder_code"] == saved["participant_code"] == "P2"
+    assert saved["packet_metrics"]["rx1"]["provisional"] is False
+    report = validate_session(folder)
+    assert report.passed, [str(f) for f in report.findings]
+    # this test session lasts seconds, so the validator warns that it is not 10 minutes
+    assert any(f.level == WARNING and f.field == "end_time_utc" for f in report.findings)
+
+
+def test_cli_records_a_continuous_dry_run(tmp_path, capsys):
+    args = ["--dry-run", "--auto", "--session-type", "continuous_no_gesture", "--participant", "P1",
+            "--room", "R1", "--room-type", "campus", "--layout", "two_tables_open_line", "--out", str(tmp_path)]
+    with pytest.raises(SystemExit):
+        main(args + ["--recorder", "P2", "--other-people", "1"])
+    assert "--recorder must equal --participant" in capsys.readouterr().err
+    assert not (tmp_path / "sessions").exists()
+    assert main(args + ["--recorder", "P1", "--other-people", "0"]) == 0
+    assert "Continuous recording complete" in capsys.readouterr().out
+    [folder] = (tmp_path / "sessions").iterdir()
+    assert not (folder / "trials.csv").exists()
+    report = validate_session(folder)
+    assert report.passed
+    assert not any(f.field == "end_time_utc" for f in report.findings)  # the full 10 minutes
+
+
+def test_a_stopped_continuous_recording_is_reported_as_not_complete(tmp_path, monkeypatch):
+    def stop(*args, **kwargs):
+        raise KeyboardInterrupt
+    monkeypatch.setattr("gestura.app.collection.record_session.run_continuous", stop)
+    with pytest.raises(SystemExit, match="not complete"):
+        main(["--dry-run", "--auto", "--session-type", "continuous_no_gesture", "--participant", "P1",
+              "--recorder", "P1", "--room", "R1", "--room-type", "campus", "--layout",
+              "two_tables_open_line", "--other-people", "0", "--out", str(tmp_path)])
+
+
+def test_notices_in_a_continuous_recording_do_not_mention_trials(tmp_path):
+    notices = []
+    source = ReaderSource(tmp_path, [ReceiverSpec("rx1", "B2", SERIAL)], LinkConfig(), notify=notices.append,
+                          notice_hint="", resolver=lambda: {}, opener=None)
+    source._on_event({"receiver_id": "rx1", "kind": "receiver_disconnected", "host_monotonic_ns": 5})
+    assert notices == ["[rx1] receiver disconnected"]

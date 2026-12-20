@@ -39,6 +39,7 @@ ERROR, WARNING, INFO = "error", "warning", "info"
 ROOM_TYPES = ("residential", "campus")
 ROOM_ROLES = ("dataset", "final_demo")
 SESSION_TYPES = ("cued_trials", "continuous_no_gesture")
+CONTINUOUS_MIN_S = 600  # a continuous recording lasts 10 minutes (recording procedure, Section 4)
 SENDER_KEYS = ("board_id", "firmware_commit", "channel", "bandwidth_mhz", "configured_packet_rate_hz")
 RECEIVER_KEYS = ("receiver_id", "board_id", "usb_serial_number", "transport_port", "firmware_commit",
                  "channel", "bandwidth_mhz", "gain_setting")
@@ -216,6 +217,11 @@ def _check_session_json(c: _Checker, s: dict, dry_run: bool) -> List[str]:
                   "end_time_utc")
         elif start is not None and end <= start:
             c.add(ERROR, P, "is not after start_time_utc", "end_time_utc")
+        elif (start is not None and s.get("session_type") == "continuous_no_gesture"
+              and (end - start).total_seconds() < CONTINUOUS_MIN_S):
+            c.add(WARNING, P, f"the continuous recording lasted {(end - start).total_seconds():.0f} s, "
+                              f"less than the planned {CONTINUOUS_MIN_S} s; it was probably stopped early",
+                  "end_time_utc")
 
     sid = s.get("session_id")
     if "session_id" in s:

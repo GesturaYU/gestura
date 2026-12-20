@@ -25,6 +25,8 @@ class FlowConfig:
     signal_check_s: float = 10.0
     min_packet_rate_hz: float = 80.0  # NFR-09
     max_loss_percent: float = 5.0     # NFR-09: loss must be below this value
+    continuous_s: float = 600.0       # continuous recording: 10 minutes (GES-73 Section 4)
+    progress_s: float = 60.0          # how often a continuous recording shows the time left
 
 
 class RealClock:
@@ -116,7 +118,7 @@ def wait_for_records(source, clock, cfg, log, poll_s=0.1):
             return
         if clock.monotonic_ns() >= deadline:
             raise FlowError(f"No packets from {', '.join(silent)} for {cfg.warmup_timeout_s:g} s. "
-                            "Check the receiver cable and the sender; the trials so far are kept.")
+                            "Check the receiver cable and the sender; what was recorded so far is kept.")
         clock.sleep(poll_s)
 
 
@@ -214,6 +216,36 @@ def run_trials(plan, session_id, source, clock, ui, beep, cfg, log, on_trial=Non
         clock.sleep(cfg.rest_s)
         _poll_into(source, log)  # packets after the end cue show that the window was fully captured
     return done
+
+
+def run_continuous(source, clock, ui, beep, cfg, log, poll_s=0.1):
+    """Record `continuous_s` of everyday activity without trials or cues; return the seconds recorded.
+
+    The only beep is at the end. A receiver that stops sending is shown to the recorder and the
+    recording goes on when its packets return; after `warmup_timeout_s` without packets the
+    recording stops with a FlowError, because the rest would hold no data.
+    """
+    start_ns = clock.monotonic_ns()
+    end_ns = start_ns + int(cfg.continuous_s * 1e9)
+    next_progress_ns = start_ns + int(cfg.progress_s * 1e9)
+    while True:
+        _poll_into(source, log)
+        now = clock.monotonic_ns()
+        if now >= end_ns:
+            break
+        silent = silent_receivers(source, clock, cfg, log)
+        if silent:
+            ui.show(f"  No packets from {', '.join(silent)}: check the cable and the sender ...")
+            wait_for_records(source, clock, cfg, log)
+            ui.show("  Packets arrive again, the recording goes on.")
+            continue
+        if now >= next_progress_ns:
+            ui.show(f"  {(now - start_ns) / 60e9:.0f} of {cfg.continuous_s / 60:g} minutes recorded")
+            next_progress_ns += int(cfg.progress_s * 1e9)
+        clock.sleep(min(poll_s, (end_ns - now) / 1e9))
+    recorded_s = (clock.monotonic_ns() - start_ns) / 1e9
+    beep(500, 600)  # everyday activity can stop now
+    return recorded_s
 
 
 class ConsoleUI:
