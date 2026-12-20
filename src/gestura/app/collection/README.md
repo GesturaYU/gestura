@@ -39,17 +39,27 @@ Use Python 3.13 or newer on Windows: Python 3.12 gives host timestamps in about 
 
 1. Copy `recording-setup.example.json` to the private folder and fill it in for the room: the
    USB serial numbers (`python -m gestura.acquisition.reader --list-ports`), the firmware commits
-   and the coded placement. Channel and bandwidth are taken from `link`.
+   and the coded placement. Channel and bandwidth are taken from `link`. The example has the
+   Sprint 6 layout `two_tables_open_line` (recording procedure, Section 6). The distance and the
+   heights are `null` on purpose: measure them with a tape (distance about 1 m between the PCB
+   antennas; both boards at the same height, the height of your tables, from the floor to the
+   antenna) and enter the measured values. The tool refuses a setup file in which one is missing.
+   `placement.layout` in the setup file is optional; when it is given, it must match `--layout`.
 2. Connect the receiver(s) and power the sender, then run, from the repository root:
 
 ```
 $env:PYTHONPATH = "src"
-py -m gestura.app.collection.record_session --setup "<private folder>\setup-R1.json" --out "<private folder>\Gestura CSI Recordings" --participant P1 --recorder P1 --room R1 --room-type campus --other-people 0
+py -m gestura.app.collection.record_session --setup "<private folder>\setup-R1.json" --out "<private folder>\Gestura CSI Recordings" --participant P1 --recorder P1 --room R1 --room-type campus --layout two_tables_open_line --other-people 0
 ```
 
 Here the participant records themselves (GES-83, GES-84): `--recorder` is the participant's own
 code and nobody else is in the room. When another member records from inside the room, use
 `--recorder P2 --other-people 1 --recorder-in-room` (the recorder counts as another person).
+
+`--layout` is required for every session and is written to `placement.layout` in `session.json`
+(schema 1.2.0, GES-99): `two_tables_open_line` when each board stands on its own table at the inner
+edge with open space under the line between them (the Sprint 6 setup, GES-98), `single_table` when
+both boards stand on one table. If the setup file also gives `placement.layout`, the two must agree.
 
 `--out` is the dataset root; the session goes to `sessions/<date>_<session_id>/` inside it. The
 tool refuses an `--out` inside the repository, so no recording can be committed. A receiver that
@@ -65,13 +75,13 @@ Windows (PowerShell):
 
 ```
 $env:PYTHONPATH = "src"
-.venv\Scripts\python.exe -m gestura.app.collection.record_session --dry-run --participant P1 --recorder P2 --room R1 --room-type campus --other-people 1 --recorder-in-room
+.venv\Scripts\python.exe -m gestura.app.collection.record_session --dry-run --participant P1 --recorder P2 --room R1 --room-type campus --layout two_tables_open_line --other-people 1 --recorder-in-room
 ```
 
 macOS:
 
 ```
-PYTHONPATH=src .venv/bin/python -m gestura.app.collection.record_session --dry-run --participant P1 --recorder P2 --room R1 --room-type campus --other-people 1 --recorder-in-room
+PYTHONPATH=src .venv/bin/python -m gestura.app.collection.record_session --dry-run --participant P1 --recorder P2 --room R1 --room-type campus --layout two_tables_open_line --other-people 1 --recorder-in-room
 ```
 
 This runs in real time with beeps and prompts (about 6 minutes). Add `--auto` for a run of a few

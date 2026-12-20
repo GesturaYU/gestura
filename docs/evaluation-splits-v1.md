@@ -1,6 +1,6 @@
 # CSI evaluation splits (v1)
 
-**Jira:** GES-74; decisions before real collection: GES-81 (Section 8). Uses the session contract docs/csi-session-contract-v1.md (schema 1.1.0).
+**Jira:** GES-74; decisions before real collection: GES-81 (Section 8). Uses the session contract docs/csi-session-contract-v1.md (schema 1.2.0).
 
 This protocol defines how recorded sessions are divided for evaluation so that no information from test sessions reaches training. It is agreed before real data collection starts. GES-86 implements the split code (UC22) for the held-out participant split and checks 1, 2 and 5 of Section 5; the rest is later work (Section 7).
 

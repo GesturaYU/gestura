@@ -1,8 +1,9 @@
 # Session validation and the private dataset layout (GES-72)
 
 `validate.py` checks recorded sessions against the session contract,
-[`docs/csi-session-contract-v1.md`](../../../docs/csi-session-contract-v1.md) (schema 1.1.0),
-Sections 2 and 3. It reports every problem with the file, the line or field, and what to fix.
+[`docs/csi-session-contract-v1.md`](../../../docs/csi-session-contract-v1.md) (schema 1.2.0;
+sessions of schema 1.1.0 are still accepted), Sections 2 and 3. It reports every problem with the
+file, the line or field, and what to fix.
 
 ## Private dataset layout
 
@@ -19,6 +20,7 @@ Gestura CSI Recordings/              # coded session data only (team OneDrive)
     receivers/rx2.ndjson
     events.ndjson
   versions/<name>.json               # dataset versions (see below)
+  session-layouts.json               # table layout of sessions recorded before schema 1.2.0
 
 Gestura Signed Consent/              # separate folder, never inside the one above
   signed forms and written confirmations
@@ -61,7 +63,7 @@ At most 20 findings per file and level are listed; the rest are counted in one l
 | File | Checks |
 |---|---|
 | Session directory | Named `<recording_date>_<session_id>`; holds only the files below (OS files such as `.DS_Store` are ignored); `trials.csv` present for `cued_trials` and absent for `continuous_no_gesture`; one `receivers/<receiver_id>.ndjson` per listed receiver and `events.ndjson`. |
-| `session.json` | Every key of Section 3; unknown keys are warned about. `schema_version` 1.1.0. `session_id` matches the UTC start time and `recording_date` its Europe/Istanbul date. Start and end are RFC 3339 UTC, end after start (a null end means the session was not finalized). `participant_code` P1–P5 and `room_id` R&lt;n&gt; (the value is not printed, since it may be a name). Allowed values of `room_type`, `room_role`, `session_type`. Sender and one or two receivers with all keys, unique receiver ids and USB serial numbers, the same channel and bandwidth. Placement per receiver. The people fields agree. `recorder_code` P1–P5 (not printed); a recorder who is the participant is not counted in the room, and a continuous recording has the participant as the recorder. A signal check that passed. `packet_metrics` per receiver: `provisional` true is accepted (warning, info for a dry run); when false, the values are complete and `missing_ids = expected_ids - unique_sender_ids`. |
+| `session.json` | Every key of Section 3; unknown keys are warned about. `schema_version` 1.2.0 or 1.1.0, and every receiver record carries the same version. `placement.layout` is `two_tables_open_line` or `single_table`; it is required from 1.2.0 on, and in a 1.1.0 session it is warned about (that layout belongs in `session-layouts.json`). `session_id` matches the UTC start time and `recording_date` its Europe/Istanbul date. Start and end are RFC 3339 UTC, end after start (a null end means the session was not finalized). `participant_code` P1–P5 and `room_id` R&lt;n&gt; (the value is not printed, since it may be a name). Allowed values of `room_type`, `room_role`, `session_type`. Sender and one or two receivers with all keys, unique receiver ids and USB serial numbers, the same channel and bandwidth. Placement per receiver. The people fields agree. `recorder_code` P1–P5 (not printed); a recorder who is the participant is not counted in the room, and a continuous recording has the participant as the recorder. A signal check that passed. `packet_metrics` per receiver: `provisional` true is accepted (warning, info for a dry run); when false, the values are complete and `missing_ids = expected_ids - unique_sender_ids`. |
 | `trials.csv` | The header of Section 3 in order; `session_id` of the session; `trial_id` 1, 2, 3, …; labels `push`, `slow_wave`, `fast_wave`, `no_gesture`; RFC 3339 cue times; cue end after cue start; windows in order without overlap; `failed` true or false with a `failed_reason` only for failed trials. Class counts other than 10/10/10/20 are warned about. |
 | `receivers/<id>.ndjson` | One JSON record per line with the host fields and the 25 wire fields; `receiver_id` of the file; `host_monotonic_ns` never going back; `raw_line` parsed again with the GES-69 parser gives the same fields. Records with another channel or bandwidth than `session.json` are warned about. |
 | `events.ndjson` | Each event has the common fields, a listed receiver and one of the kinds `malformed_record`, `receiver_restarted`, `config_mismatch`, `receiver_disconnected`, `receiver_reconnected`, `receiver_stalled`, `receiver_resumed`, with its own fields; `malformed_record` reasons are the seven reason codes. `receiver_stalled` / `receiver_resumed` come from the GES-69 reader and are added to the contract's events table by GES-70. |
@@ -89,8 +91,23 @@ python -m gestura.dataset.version "<path to Gestura CSI Recordings>" --check csi
 **One board setup per version.** Sessions recorded with another placement are different data: a
 model trained on one setup does not carry over to the other (PR #28 review). Name the session
 folders of one setup with `--sessions`; without it, every session folder under `sessions/` is
-used. The tool warns, and the summary says so, when the board heights or distances of the
-sessions differ.
+used. The tool warns, and the summary says so, when the table layouts or the board heights or
+distances of the sessions differ.
+
+**Table layout (GES-99).** A session of schema 1.2.0 has its layout in `placement.layout`. A
+session recorded before has none; its layout is given in `session-layouts.json` at the dataset
+root, a small private file that maps the `session_id` to the layout:
+
+```json
+{"S20261212-101500": "two_tables_open_line"}
+```
+
+The validator checks this file when it checks a dataset root: a layout must be
+`two_tables_open_line` or `single_table`, a `session_id` must exist under `sessions/` (warning
+otherwise) and must not contradict `placement.layout`. A session with no known layout is listed
+as information. An error in the file stops the version tool. The version records the layout of
+every session and where it came from; the summary shows it, marks a session with no known layout
+as **unknown**, and warns when a version mixes layouts.
 
 Building a version:
 
@@ -106,8 +123,8 @@ Building a version:
 4. The version is written to `versions/<name>.json` next to `sessions/`. It holds session ids
    and codes, so the tool refuses to write it inside the repository. A version is never
    changed: an existing name is refused, and new sessions go into a new version.
-5. `--summary` writes the part that is committed: sessions per room, participant and day, board
-   heights and distance per session, accepted samples per class against NFR-04, packet rate and
+5. `--summary` writes the part that is committed: sessions per room, participant and day, table
+   layout, board heights and distance per session, accepted samples per class against NFR-04, packet rate and
    loss per session against NFR-09, and the sessions left out. It has no session ids, recording
    dates, participant and room codes or free-text placement descriptions.
 

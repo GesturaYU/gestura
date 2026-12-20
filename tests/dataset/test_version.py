@@ -49,7 +49,7 @@ def test_version_lists_whole_sessions_with_their_checksums(root):
     m = dv.build_version(root, "csi-v1", CREATED)
     assert m["dataset_version"] == "csi-v1"
     assert m["created_utc"] == "2026-12-12T12:00:00Z"
-    assert m["schema_versions"] == ["1.1.0"]
+    assert m["schema_versions"] == ["1.2.0"]
     assert m["excluded"] == []
     assert [s["participant_code"] for s in m["sessions"]] == ["P1", "P5"]  # by start time
     for s in m["sessions"]:
@@ -240,8 +240,8 @@ def test_version_records_the_placement_and_notices_mixed_setups(root):
 
 def test_summary_shows_the_board_heights_and_distance_without_the_description(root):
     text = dv.summary_markdown(dv.build_version(root, "csi-v1", CREATED))
-    assert "| 1 | campus | 0.75 m | rx1 | 0.75 m | 1 m |" in text
-    assert "| 2 | residential | 0.75 m | rx1 | 0.75 m | 1 m |" in text
+    assert "| 1 | campus | `two_tables_open_line` | 0.75 m | rx1 | 0.75 m | 1 m |" in text
+    assert "| 2 | residential | `two_tables_open_line` | 0.75 m | rx1 | 0.75 m | 1 m |" in text
     assert "synthetic session, no boards" not in text  # free text stays in the private file
 
 
@@ -267,3 +267,84 @@ def test_command_line_with_sessions(root, tmp_path, capsys):
     assert dv.main([str(root), "--name", "unknown", "--sessions", "nothing"]) == 1
     with pytest.raises(SystemExit):
         dv.main([str(root), "--check", "one-setup", "--sessions", first.name])
+
+
+# -- table layout (schema 1.2.0, GES-99) ----------------------------------------------------------
+def _as_schema_1_1_0(folder):
+    """A session recorded before schema 1.2.0: no placement.layout, records of schema 1.1.0."""
+    folder = Path(folder)
+    path = folder / "session.json"
+    s = json.loads(path.read_text(encoding="utf-8"))
+    s["schema_version"] = "1.1.0"
+    del s["placement"]["layout"]
+    path.write_text(json.dumps(s, indent=2), encoding="utf-8")
+    rx = folder / "receivers" / "rx1.ndjson"
+    lines = [json.loads(line) for line in rx.read_text(encoding="utf-8").splitlines()]
+    rx.write_text("".join(json.dumps({**o, "schema_version": "1.1.0"}) + "\n" for o in lines), encoding="utf-8")
+    return s["session_id"]
+
+
+def _set_layout(folder, layout):
+    _edit_session(folder, placement={**json.loads((Path(folder) / "session.json").read_text(encoding="utf-8"))
+                                     ["placement"], "layout": layout})
+
+
+def test_version_records_the_layout_of_every_session(root):
+    m = dv.build_version(root, "csi-v1", CREATED)
+    assert [(s["layout"], s["layout_source"]) for s in m["sessions"]] == [("two_tables_open_line", "session.json")] * 2
+    assert not dv.mixed_layouts(m) and dv.unknown_layouts(m) == 0
+    text = dv.summary_markdown(m)
+    assert "layouts differ" not in text and "is unknown" not in text
+
+
+def test_old_session_without_a_mapping_is_marked_unknown(root, capsys):
+    first, _ = _folders(root)
+    _as_schema_1_1_0(first)
+    m = dv.build_version(root, "csi-v1", CREATED)
+    assert m["schema_versions"] == ["1.1.0", "1.2.0"]
+    assert m["sessions"][0]["layout"] is None and dv.unknown_layouts(m) == 1
+    assert not dv.mixed_layouts(m)  # an unknown layout is reported on its own
+    text = dv.summary_markdown(m)
+    assert "| 1 | campus | **unknown** |" in text
+    assert "The table layout of 1 session is unknown: add it to `session-layouts.json`." in text
+    assert dv.main([str(root), "--name", "csi-v2"]) == 0
+    captured = capsys.readouterr()
+    assert "table layout of 1 session(s) is unknown" in captured.err
+    assert "layout unknown" in captured.out
+
+
+def test_old_session_takes_its_layout_from_the_mapping_file(root):
+    first, _ = _folders(root)
+    sid = _as_schema_1_1_0(first)
+    (root / "session-layouts.json").write_text(json.dumps({sid: "two_tables_open_line"}), encoding="utf-8")
+    m = dv.build_version(root, "csi-v1", CREATED)
+    assert (m["sessions"][0]["layout"], m["sessions"][0]["layout_source"]) == ("two_tables_open_line",
+                                                                               "session-layouts.json")
+    assert dv.unknown_layouts(m) == 0 and not dv.mixed_layouts(m)
+    assert "| 1 | campus | `two_tables_open_line` (mapping file) |" in dv.summary_markdown(m)
+
+
+def test_mixed_layouts_are_warned_about(root, capsys):
+    first, second = _folders(root)
+    _set_layout(second, "single_table")
+    m = dv.build_version(root, "csi-v1", CREATED)
+    assert dv.mixed_layouts(m)
+    assert "**The table layouts differ between the sessions of this version.**" in dv.summary_markdown(m)
+    assert dv.main([str(root), "--name", "mixed"]) == 0
+    assert "table layouts differ" in capsys.readouterr().err
+    assert dv.main([str(root), "--name", "one-layout", "--sessions", first.name]) == 0
+    assert "warning" not in capsys.readouterr().err
+
+
+def test_a_broken_mapping_file_stops_the_version(root):
+    (root / "session-layouts.json").write_text("{not json", encoding="utf-8")
+    with pytest.raises(dv.VersionError, match="session-layouts.json"):
+        dv.build_version(root, "csi-v1", CREATED)
+
+
+def test_summary_of_a_version_built_before_layouts_still_works(root):
+    m = dv.build_version(root, "csi-v1", CREATED)
+    for s in m["sessions"]:
+        del s["layout"], s["layout_source"]
+    text = dv.summary_markdown(m)  # e.g. --check csi-v1 --summary on an older version file
+    assert "| 1 | campus | **unknown** |" in text

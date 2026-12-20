@@ -13,7 +13,10 @@ import re
 from dataclasses import dataclass
 from typing import Optional, Union
 
-SCHEMA_VERSION = "1.1.0"
+# Contract schema version written into every accepted record. It follows the contract version
+# (gestura.app.collection.session_files.SCHEMA_VERSION); the wire record itself did not change in
+# 1.2.0, which only adds placement.layout to session.json.
+SCHEMA_VERSION = "1.2.0"
 
 FIELDS = (
     "type", "id", "mac", "rssi", "rate", "sig_mode", "mcs", "bandwidth", "smoothing",

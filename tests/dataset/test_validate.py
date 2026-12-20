@@ -48,7 +48,8 @@ def _ndjson(path, objs):
 def build_session(root: Path) -> Path:
     """A complete synthetic cued session as the reader (GES-69) and the flow (GES-71) write it."""
     session = new_session(START, "P1", "R1", "campus", "dataset", SETUP, other_people_count=1,
-                          recorder_in_room=True, recorder_code="P2", collection_tool_version="test 0000000")
+                          recorder_in_room=True, recorder_code="P2", collection_tool_version="test 0000000",
+                          layout="two_tables_open_line")
     trials, t = [], T0_NS + int(LEAD_S * 1e9)
     for p in make_trial_plan(rng=random.Random(1)):
         a, b = t, t + int(TRIAL_S * 1e9)
@@ -150,7 +151,8 @@ def test_complete_synthetic_session_passes_without_findings(session):
 
 def test_recording_flow_dry_run_passes(tmp_path, capsys):
     code = record_session.main(["--dry-run", "--auto", "--participant", "P2", "--recorder", "P1", "--room", "R3",
-                                "--room-type", "residential", "--other-people", "0", "--out", str(tmp_path)])
+                                "--room-type", "residential", "--layout", "two_tables_open_line",
+                                "--other-people", "0", "--out", str(tmp_path)])
     assert code == 0
     capsys.readouterr()
     result = validate_path(tmp_path)
@@ -331,3 +333,111 @@ def test_command_line_exit_codes(session, tmp_path, capsys):
     empty = tmp_path / "empty"
     empty.mkdir()
     assert main([str(empty)]) == 2
+
+
+# -- table layout (schema 1.2.0, GES-99) ----------------------------------------------------------
+def as_schema_1_1_0(folder):
+    """Turn a session into one recorded before schema 1.2.0: no placement.layout, old records."""
+    def old(s):
+        s["schema_version"] = "1.1.0"
+        del s["placement"]["layout"]
+    edit_json(folder, old)
+    edit_ndjson(folder / "receivers" / "rx1.ndjson",
+                lambda objs: [o.update(schema_version="1.1.0") for o in objs])
+
+
+def session_id(folder):
+    return json.loads((folder / "session.json").read_text(encoding="utf-8"))["session_id"]
+
+
+def test_new_sessions_store_the_layout_in_the_new_schema_version(session):
+    s = json.loads((session / "session.json").read_text(encoding="utf-8"))
+    assert s["schema_version"] == "1.2.0" == wire.SCHEMA_VERSION
+    assert s["placement"]["layout"] == "two_tables_open_line"
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda s: s["placement"].pop("layout"), "required key is missing"),
+    (lambda s: s["placement"].update(layout="two_tables"), "not one of two_tables_open_line, single_table"),
+    (lambda s: s["placement"].update(layout=None), "not one of"),
+])
+def test_missing_or_unknown_layout_fails(session, change, message):
+    edit_json(session, change)
+    report = validate_session(session)
+    assert not report.passed
+    [f] = errors(report)
+    assert (f.path, f.field) == ("session.json", "placement.layout") and message in f.message
+
+
+def test_single_table_layout_passes(session):
+    edit_json(session, lambda s: s["placement"].update(layout="single_table"))
+    report = validate_session(session)
+    assert report.passed and report.layout == "single_table"
+
+
+def test_schema_1_1_0_session_without_a_layout_stays_valid(session):
+    as_schema_1_1_0(session)
+    report = validate_session(session)
+    assert report.passed, [str(f) for f in report.findings]
+    assert [f for f in report.findings if f.level in (ERROR, WARNING)] == []
+    assert (report.schema_version, report.layout) == ("1.1.0", None)
+
+
+def test_records_must_carry_the_schema_version_of_the_session(session):
+    edit_json(session, lambda s: s.update(schema_version="1.1.0") or s["placement"].pop("layout"))
+    report = validate_session(session)  # session 1.1.0, records still 1.2.0
+    assert has_error(report, "receivers/rx1.ndjson", "schema_version")
+    assert any("expected 1.1.0 as in session.json" in f.message for f in errors(report))
+
+
+def test_unknown_schema_version_fails(session):
+    edit_json(session, lambda s: s.update(schema_version="1.0.0"))
+    report = validate_session(session)
+    assert any(f.field == "schema_version" and "1.1.0 and 1.2.0" in f.message for f in errors(report))
+
+
+def test_layout_in_a_schema_1_1_0_session_warns(session):
+    as_schema_1_1_0(session)
+    edit_json(session, lambda s: s["placement"].update(layout="two_tables_open_line"))
+    report = validate_session(session)
+    assert report.passed
+    assert any(f.level == WARNING and f.field == "placement.layout" and "session-layouts.json" in f.message
+               for f in report.findings)
+
+
+def test_dataset_root_reads_the_layout_mapping_file(session):
+    root = session.parents[1]
+    as_schema_1_1_0(session)
+    result = validate_path(root)
+    assert result.passed
+    [info] = [f for f in result.findings if f.level == INFO]
+    assert info.path == "session-layouts.json" and info.field == session_id(session)
+
+    (root / "session-layouts.json").write_text(json.dumps({session_id(session): "two_tables_open_line"}),
+                                               encoding="utf-8")
+    result = validate_path(root)
+    assert result.passed and result.findings == []  # not reported as a file outside the layout
+
+
+@pytest.mark.parametrize("content, level, message", [
+    ("{not json", ERROR, "cannot be read as JSON"),
+    ('["S20261121-090000"]', ERROR, "must be one JSON object"),
+    ('{"S20261121-090000": "two_tables"}', ERROR, "not one of"),
+    ('{"session one": "single_table"}', ERROR, "is not a session_id"),
+    ('{"S20990101-000000": "single_table"}', WARNING, "no session under sessions/"),
+])
+def test_layout_mapping_file_problems_are_reported(session, content, level, message):
+    root = session.parents[1]
+    as_schema_1_1_0(session)
+    (root / "session-layouts.json").write_text(content, encoding="utf-8")
+    findings = [f for f in validate_path(root).findings if f.path == "session-layouts.json" and f.level == level]
+    assert any(message in f.message for f in findings), [str(f) for f in findings]
+
+
+def test_layout_mapping_file_that_contradicts_session_json_fails(session):
+    root = session.parents[1]
+    (root / "session-layouts.json").write_text(json.dumps({session_id(session): "single_table"}), encoding="utf-8")
+    result = validate_path(root)
+    assert not result.passed
+    assert any("placement.layout in its session.json is 'two_tables_open_line'" in f.message
+               for f in result.findings)
