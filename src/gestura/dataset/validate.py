@@ -22,7 +22,7 @@ import re
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -39,6 +39,10 @@ ERROR, WARNING, INFO = "error", "warning", "info"
 ROOM_TYPES = ("residential", "campus")
 ROOM_ROLES = ("dataset", "final_demo")
 SESSION_TYPES = ("cued_trials", "continuous_no_gesture")
+CONTINUOUS_MIN_S = 600  # a continuous recording lasts 10 minutes (recording procedure, Section 4)
+# The recording time is measured on the UTC clock, which the computer can adjust a little while it
+# records; a recording this much shorter than CONTINUOUS_MIN_S is still taken as complete.
+CONTINUOUS_TOLERANCE_S = 1.0
 SENDER_KEYS = ("board_id", "firmware_commit", "channel", "bandwidth_mhz", "configured_packet_rate_hz")
 RECEIVER_KEYS = ("receiver_id", "board_id", "usb_serial_number", "transport_port", "firmware_commit",
                  "channel", "bandwidth_mhz", "gain_setting")
@@ -216,6 +220,8 @@ def _check_session_json(c: _Checker, s: dict, dry_run: bool) -> List[str]:
                   "end_time_utc")
         elif start is not None and end <= start:
             c.add(ERROR, P, "is not after start_time_utc", "end_time_utc")
+        elif start is not None and s.get("session_type") == "continuous_no_gesture":
+            _check_continuous_length(c, s, start, end)
 
     sid = s.get("session_id")
     if "session_id" in s:
@@ -430,6 +436,32 @@ def _check_recorder(c: _Checker, s: dict) -> None:
     if s.get("session_type") == "continuous_no_gesture" and rc != s.get("participant_code"):
         c.add(ERROR, P, "a continuous recording is made by the participant, so it must equal "
                         "participant_code", "recorder_code")
+
+
+def _recording_start(s: dict, start):
+    """Where the 10 minutes of a continuous recording start: right after the signal check.
+
+    The session starts earlier, before the gain warm-up and the signal check. Without a usable
+    signal check the session start is used, so the measured time can only be too long.
+    """
+    sc = s.get("signal_check")
+    if isinstance(sc, dict):
+        checked = parse_utc(sc.get("time_utc"))
+        interval = sc.get("interval_s")
+        if checked is not None and isinstance(interval, (int, float)) and not isinstance(interval, bool) \
+                and interval > 0:
+            return checked + timedelta(seconds=interval), "the end of the signal check"
+    return start, "the session start"
+
+
+def _check_continuous_length(c: _Checker, s: dict, start, end) -> None:
+    P = "session.json"
+    begin, measured_from = _recording_start(s, start)
+    recorded_s = (end - begin).total_seconds()
+    if recorded_s < CONTINUOUS_MIN_S - CONTINUOUS_TOLERANCE_S:
+        c.add(WARNING, P, f"the continuous recording lasted {recorded_s:.1f} s from {measured_from}, "
+                          f"less than the planned {CONTINUOUS_MIN_S} s; it was probably stopped early "
+                          "and should be deleted and recorded again", "end_time_utc")
 
 
 def _check_signal_check(c: _Checker, s: dict, receiver_ids: List[str]) -> None:

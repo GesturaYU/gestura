@@ -1,6 +1,17 @@
 """Checks that trial labels line up with the packets on the host monotonic clock (GES-71 dry run)."""
 
 
+def packet_gaps(events, receiver_ids, min_gap_s=1.0):
+    """Return {receiver_id: [gap in seconds, ...]}: pauses of at least `min_gap_s` between records."""
+    out = {}
+    for rid in receiver_ids:
+        times = sorted(e.host_monotonic_ns for e in events
+                       if e.receiver_id == rid and e.kind == "record")
+        gaps = [(b - a) / 1e9 for a, b in zip(times, times[1:])]
+        out[rid] = [g for g in gaps if g >= min_gap_s]
+    return out
+
+
 def check_alignment(trials, events, receiver_ids, rate_hz, min_fraction=0.8):
     """Return a list of problems; an empty list means the labels and packets line up.
 

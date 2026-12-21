@@ -6,9 +6,9 @@ import random
 
 import pytest
 
-from gestura.app.collection.alignment import check_alignment
+from gestura.app.collection.alignment import check_alignment, packet_gaps
 from gestura.app.collection.flow import (AutoUI, FakeClock, FlowConfig, FlowError,
-                                         run_signal_check, run_trials, wait_for_warmup)
+                                         run_signal_check, run_continuous, run_trials, wait_for_warmup)
 from gestura.app.collection.record_session import record
 from gestura.app.collection.session_files import TRIALS_COLUMNS
 from gestura.app.collection.sources import SourceEvent, SyntheticSource
@@ -17,7 +17,8 @@ from gestura.app.collection.trial_plan import make_trial_plan
 
 def _args(out):
     return argparse.Namespace(participant="P2", recorder="P1", room="R3", room_type="residential",
-                              room_role="dataset", layout="two_tables_open_line", other_people=1, recorder_in_room=True, out=str(out))
+                              room_role="dataset", layout="two_tables_open_line", other_people=1, recorder_in_room=True, out=str(out),
+                              session_type="cued_trials")
 
 
 def _run(tmp_path, failed=None):
@@ -209,3 +210,42 @@ def test_the_start_beep_waits_while_a_receiver_sends_nothing():
 def test_a_reader_that_stops_ends_the_session_instead_of_running_empty_trials():
     with pytest.raises(FlowError, match="No packets from rx1"):
         _trials_with_gap(4.0, None)
+
+
+# -- continuous recording (10 minutes, no trials) ------------------------------------------------
+def _continuous(gap_from_s=None, gap_s=None):
+    clock = FakeClock()
+    source = GapSource(["rx1"], clock)
+    source.start()
+    log, ui, beeps = [], ShowUI(), []
+    wait_for_warmup(source, clock, FlowConfig(), log)
+    start = clock.monotonic_ns()
+    if gap_from_s is not None:
+        source.gap_from_ns = start + int(gap_from_s * 1e9)
+        source.gap_to_ns = None if gap_s is None else source.gap_from_ns + int(gap_s * 1e9)
+    recorded_s = run_continuous(source, clock, ui, lambda f, ms: beeps.append(clock.monotonic_ns() - start),
+                                FlowConfig(), log)
+    return recorded_s, log, ui, beeps
+
+
+def test_a_continuous_recording_lasts_ten_minutes_with_one_beep_at_the_end():
+    recorded_s, log, ui, beeps = _continuous()
+    assert recorded_s == pytest.approx(600, abs=0.2)
+    assert len(beeps) == 1 and beeps[0] >= 600 * 10**9
+    assert sum(e.kind == "record" for e in log) >= 600 * 90
+    assert len(ui.shown) == 9 and "1 of 10 minutes" in ui.shown[0]
+    assert packet_gaps(log, ["rx1"]) == {"rx1": []}
+
+
+def test_a_continuous_recording_goes_on_after_a_short_pause_and_reports_it():
+    recorded_s, log, ui, _ = _continuous(gap_from_s=100, gap_s=8)
+    assert recorded_s == pytest.approx(600, abs=0.2)
+    assert any("No packets from rx1" in text for text in ui.shown)
+    assert any("arrive again" in text for text in ui.shown)
+    [gap] = packet_gaps(log, ["rx1"])["rx1"]
+    assert gap == pytest.approx(8, abs=0.1)
+
+
+def test_a_continuous_recording_stops_when_the_packets_do_not_come_back():
+    with pytest.raises(FlowError, match="No packets from rx1 for 30 s"):
+        _continuous(gap_from_s=100)
