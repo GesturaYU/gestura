@@ -88,6 +88,36 @@ def test_fit_sees_only_training_windows_and_predict_only_test_windows(two):
         assert fit[2] == [table[x.tobytes()][0] for x in fit[1]]  # labels line up with X
 
 
+def test_check_7_gets_the_training_sessions_and_rejects_a_fold_fitted_on_a_test_session(
+        two, monkeypatch):
+    root, _, _ = two
+    from gestura.evaluation import compare as compare_module, splits
+    seen = []
+    real = splits.leakage_failures
+
+    def spy(fold, sessions, trials=None, fitted=None):
+        seen.append((fold.held_out, fitted))
+        return real(fold, sessions, trials, fitted)
+
+    monkeypatch.setattr(compare_module.splits, "leakage_failures", spy)
+    result = compare(root, "csi-test", make=lambda model, rate_hz, seed: Fake(constant_answer),
+                     models=("threshold",))
+    fitted = {held_out: f for held_out, f in seen if f is not None}
+    assert fitted == {fold.held_out: {"recognizer": fold.train_ids} for fold in result.folds}
+
+    def leaky(fold, sessions, trials=None, fitted=None):
+        if fitted is not None:
+            fitted = {"recognizer": fitted["recognizer"] + fold.test_ids}
+        return real(fold, sessions, trials, fitted)
+
+    monkeypatch.setattr(compare_module.splits, "leakage_failures", leaky)
+    result = compare(root, "csi-test", make=lambda model, rate_hz, seed: Fake(constant_answer),
+                     models=("threshold",))
+    assert result.folds == ()
+    assert len(result.rejected) == 2
+    assert all({f.check for f in r.failures} == {7} for r in result.rejected)
+
+
 def test_seed_dependent_fake_gives_five_seed_summaries_and_a_summed_matrix(two):
     root, _, windows = two
     perfect = perfect_answer(windows)

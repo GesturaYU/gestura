@@ -1,8 +1,10 @@
 # CSI evaluation splits (v1)
 
-**Jira:** GES-74; decisions before real collection: GES-81 (Section 8). Uses the session contract docs/csi-session-contract-v1.md (schema 1.2.0).
+**Jira:** GES-74; decisions before real collection: GES-81 (Section 8); Sprint 6 decisions: GES-98 (Section 9); split code: GES-86, GES-100. Uses the session contract docs/csi-session-contract-v1.md (schema 1.2.0).
 
-This protocol defines how recorded sessions are divided for evaluation so that no information from test sessions reaches training. It is agreed before real data collection starts. GES-86 implements the split code (UC22) for the held-out participant split and checks 1, 2 and 5 of Section 5; the rest is later work (Section 7).
+This protocol defines how recorded sessions are divided for evaluation so that no information from test sessions reaches training. It is agreed before real data collection starts. GES-86 and GES-100 implement the split code (UC22) for the three comparisons and the checks of Section 5 (Section 7).
+
+The open questions were decided in Sprint 6 (GES-98, Section 9). Where this document and the Confluence page [CSI Evaluation Splits](https://gestura-se4910.atlassian.net/wiki/spaces/GP/pages/32473089/CSI+Evaluation+Splits) differ, the Confluence page applies.
 
 **Sources:**
 
@@ -26,11 +28,12 @@ The targets below are provisional acceptance targets from the SoW (Table 12). Th
 
 ### 2.1 Held-out day
 
-- **Grouping key:** `recording_date`.
-- **Rule.** The SoW (NFR-01) says to train on the first two recording days of each room and test on the third. A room's day order comes from sorting the `recording_date` values of its sessions; the recording procedure records each room on 3 different days. The contract (Section 3) says that every session of a held-out date, in any room, is excluded from training. Both rules are combined:
-  - **Test:** the sessions on each dataset room's third day. Their dates are the test dates.
-  - **Training and validation:** the sessions on each dataset room's first and second days, except any session whose `recording_date` equals a test date (in any room). Such sessions are used for neither training nor validation.
-- **Note on the recording schedule.** The schedule should avoid a date being one room's third day and another room's first or second day. Under the combined rule, the sessions of that other room on that date would drop out of training.
+- **Grouping key:** the pair (`room_id`, `recording_date`).
+- **Rule.** The SoW (NFR-01) says to train on the first two recording days of each room and test on the third. A room's day order comes from sorting the `recording_date` values of its sessions. Decided in GES-98 (question 1):
+  - **Test:** the sessions on each dataset room's last recording day.
+  - **Training and validation:** the sessions on the room's earlier days. Only the sessions of the same room on its test date are held out; sessions of other rooms on that date stay on the training side.
+  - **Rooms with one recording day** are not part of this comparison (in Sprint 6, the campus reference session).
+  - This gives one fold, which holds the last day of every room with at least two recording days.
 - **Target:** macro-F1 ≥ 0.70; lowest per-class F1 ≥ 0.40 (NFR-02).
 
 ### 2.2 Held-out participant
@@ -43,7 +46,7 @@ The targets below are provisional acceptance targets from the SoW (Table 12). Th
 ### 2.3 Held-out room
 
 - **Grouping key:** `room_id`.
-- **Rule.** Leave one dataset room out: train on the sessions of the other dataset rooms and test on the sessions of the held-out room. This gives one fold per dataset room (see open question 2). The final demonstration room is never in training (Section 1).
+- **Rule.** Leave one dataset room out: train on the sessions of the other dataset rooms and test on the sessions of the held-out room. This gives one fold per dataset room (at least 6 in Sprint 6, Section 9). The final demonstration room is never in training (Section 1).
 - **Target:** macro-F1 ≥ 0.50.
 
 ### 2.4 Reporting the comparisons
@@ -58,9 +61,11 @@ Each comparison is reported separately. The results of the three comparisons are
 |---|---|
 | Held-out participant | All sessions of one training participant. |
 | Held-out room | All sessions of one training room. |
-| Held-out day | The sessions on the second day of each dataset room (see open question 3). |
+| Held-out day | The sessions on the day before the last day of each dataset room with at least three recording days (with three days, the second day). No training session is left out because of its date; dates are compared only within a room (GES-98, question 3). |
 
 > **For the reviewers to confirm:** this validation grouping is a choice made in this protocol, not a rule from the SoW or the contract.
+
+In Sprint 6 no recognizer is selected: the validation sessions are added to training (GES-98, Section 9).
 
 **What is decided without test data.** Everything that is chosen or fitted is decided on training and validation data only, never on test data:
 
@@ -88,7 +93,7 @@ Each comparison is reported separately. The results of the three comparisons are
 | `class_label` | `trials.csv`. | Labels; per-class sample counts (NFR-04). |
 | `failed` | `trials.csv`. | Excludes failed trials. |
 | `cue_start_monotonic_ns`, `cue_end_monotonic_ns` | `trials.csv`; matched to `host_monotonic_ns` in `receivers/<receiver_id>.ndjson`. | Assigns packets and windows to trials. |
-| `schema_version` | `session.json`. | All sessions in one evaluation use the same schema version. |
+| `schema_version` | `session.json`. | All sessions in one evaluation have the same major schema version (Section 5, check 6). |
 
 **Fields per comparison.**
 
@@ -101,16 +106,16 @@ Each comparison is reported separately. The results of the three comparisons are
 
 **Schema check.** Every field above is stored by contract 1.1.0 (Sections 2 and 3), so no field is missing for the splits as defined in Sections 1–3. Contract 1.0.0 recorded whether the recorder was in the room but not who it was; `recorder_code` was added in 1.1.0 (GES-81, open question 4).
 
-## 5. Leakage check (later work)
+## 5. Leakage check
 
 The split code must run these checks for every fold before any result is reported. If a check fails, no result of that fold is reported.
 
 1. No `session_id` is in more than one of inner training, validation and test during model selection, and no test session is in the final training set.
-2. No value of the held-out key (test date, held-out participant code, held-out room ID) appears in the training or validation sessions. For held-out day, this includes the date rule of Section 2.1. For held-out participant, the held-out participant is also not the recorder in the room of any training or validation session (Section 2.2).
+2. No value of the held-out key appears in the training or validation sessions: the (`room_id`, `recording_date`) pair of a test session for held-out day, the held-out participant code, or the held-out room ID. For held-out day, the same date in another room is not leakage (Section 2.1). For held-out participant, the held-out participant is also not the recorder in the room of any training or validation session (Section 2.2).
 3. No `final_demo` session is in training or validation.
 4. No `continuous_no_gesture` session is in any classification split.
 5. No trial with `failed = true` is in training, validation or test.
-6. All sessions used in the evaluation have the same `schema_version`.
+6. All sessions used in the evaluation have the same major `schema_version`. Minor versions only add fields (1.1.0 `recorder_code`, 1.2.0 `placement.layout`), and every field the splits use is read from each session, so 1.1.0 and 1.2.0 sessions can be evaluated together (GES-100).
 7. Everything that is fitted or chosen (Section 3) records the `session_id`s it was computed from, and none of them is a test session.
 
 ## 6. What is reported with each result
@@ -121,12 +126,12 @@ The split code must run these checks for every fold before any result is reporte
 | Groups | The held-out group (test dates, participant code or room ID) and the validation group. |
 | Sessions | The `session_id`s of training, validation and test. |
 | Sample counts | Accepted samples per class (failed trials excluded) for the whole dataset and in training, validation and test (NFR-04). Samples are counted from the trial labels in `trials.csv`, as NFR-04 counts them from the dataset labels. |
-| Metric definition | Macro-averaged F1 as the unweighted mean of the per-class F1 over the four classes `push`, `slow_wave`, `fast_wave` and `no_gesture` (NFR-01). Per-class precision, recall and F1 from the confusion matrix, and the lowest per-class F1 (NFR-02). The difference in macro-averaged F1 between the selected recognizer and the threshold reference, on the same test sessions (NFR-03). The 95% confidence interval from resampling complete test sessions (NFR-01); for NFR-03, the 95% confidence interval of the paired difference (Table 12) (see open question 5). |
+| Metric definition | Macro-averaged F1 as the unweighted mean of the per-class F1 over the four classes `push`, `slow_wave`, `fast_wave` and `no_gesture` (NFR-01). Per-class precision, recall and F1 from the confusion matrix, and the lowest per-class F1 (NFR-02). The difference in macro-averaged F1 between the selected recognizer and the threshold reference, on the same test sessions (NFR-03). The 95% confidence interval from resampling complete test sessions (NFR-01); for NFR-03, the 95% confidence interval of the paired difference (Table 12). For several folds, the value and the interval come from the pooled test predictions (Section 9). |
 | Versions | The dataset version and its `content_sha256` (GES-85, [dataset README](../src/gestura/dataset/README.md), "Dataset versions"), `schema_version` and the commit of the evaluation code, so that the result can be reproduced. |
 
 ## 7. Later work
 
-- Implementing the split code (UC22) and the leakage check of Section 5 is outside GES-74. GES-86 implements the held-out participant split (Section 2.2) and checks 1, 2 and 5 of Section 5 ([src/gestura/evaluation/](../src/gestura/evaluation/README.md)). The held-out day and held-out room splits and checks 3, 4, 6 and 7 remain later work.
+- Implementing the split code (UC22) and the leakage check of Section 5 is outside GES-74. GES-86 implements the held-out participant split (Section 2.2) and checks 1, 2 and 5 of Section 5; GES-100 the held-out day and held-out room splits (Sections 2.1 and 2.3) and checks 3, 4, 6 and 7 ([src/gestura/evaluation/](../src/gestura/evaluation/README.md)). Check 7 runs in the recognizer comparison (GES-90), on what the recognizers are fitted on.
 - Model performance is not reported in GES-74.
 
 ## 8. Decisions before real collection (GES-81)
@@ -148,13 +153,17 @@ Both rooms have `room_role: dataset`. The story owners choose the room code, the
 - **What the Sprint 5 result means.** With one participant per room, the held-out participant comparison has two folds, and each fold also changes the room. Its result checks the pipeline from recording to report; it is not a measurement against the targets of Section 2.
 - **No validation in Sprint 5.** The training side of each fold has one participant, so the validation set is empty (Section 3). Models are trained without validation and no model selection is made; the settings are fixed in advance (decided 8–9 Dec).
 
+## 9. Sprint 6 decisions (GES-98)
+
+The open questions were decided in Sprint 6, before the Sprint 6 sessions were recorded. The full decisions are on the Confluence page [CSI Evaluation Splits](https://gestura-se4910.atlassian.net/wiki/spaces/GP/pages/32473089/CSI+Evaluation+Splits); Sections 2.1, 3 and 5 are updated to match them.
+
+- **Held-out day (questions 1 and 3).** Dates are compared only within a room: the held-out unit is the pair (`room_id`, `recording_date`). Rooms with one recording day are not part of this comparison (Section 2.1).
+- **Rooms (question 2).** The final demonstration room is chosen when the final demonstration place is known; until then it is not recorded. Each classroom used is a separate room. In Sprint 6 the dataset has at least 6 rooms, so the held-out room comparison has at least 6 folds.
+- **Combining folds (question 5).** The reported value is computed from the pooled test predictions of all folds. The 95% confidence interval resamples complete test sessions from the pooled set, and the paired difference of NFR-03 is resampled in the same way. The result of each fold is also reported.
+- **Sample count (question 6).** The 11 Sprint 6 sessions do not reach NFR-04; the remaining samples are collected in Sprint 7 (at least 44 sessions in total). NFR-04 applies to the whole dataset; the counts per fold are reported (Section 6) but are not a separate target.
+- **Validation in Sprint 6.** No recognizer is selected in Sprint 6; the validation sessions are added to training, a recorded deviation from Section 3. The FR-25 selection is made in Sprint 7.
+- **Schema versions (GES-100).** Sessions of contract 1.1.0 and 1.2.0 are evaluated together (Section 5, check 6).
+
 ## Open questions
 
-Question 4 was decided in GES-81 (Section 8). The others are decided in Sprint 6, before the sessions they affect are recorded.
-
-1. **Held-out day:** is the combined rule of Section 2.1 acceptable, and will the recording schedule avoid the date overlap described there? *Decided in:* Sprint 6, when the recording days of the remaining rooms are scheduled.
-2. **Held-out room:** the recording procedure (GES-73, Section 4) keeps the final demonstration room out of training. With five residential rooms and the campus rooms (Section 8), is the final demonstration room one of the dataset rooms or an additional room, and how many campus rooms are recorded? The number of folds in Section 2.3 follows from this. *Decided in:* Sprint 6, before the remaining rooms are recorded.
-3. **Held-out day:** a room's second day (validation) can fall on the same date as another room's first day (training), which puts validation and training sessions on the same date. Should such training sessions be left out of the inner training set during model selection, as is done for the test dates? *Decided in:* Sprint 6, with question 1.
-4. **Recorder identity (held-out participant):** decided in GES-81. `recorder_code` is added (contract 1.1.0; Sections 2.2 and 8).
-5. **Combining folds:** the held-out participant and held-out room comparisons have several folds, but each has one SoW target. Is the reported value computed from the pooled test predictions of all folds, or as the mean of the fold results, and how is the confidence interval resampled in that case? *Decided in:* Sprint 6.
-6. **Sample count (NFR-04):** NFR-04 asks for at least 432 accepted samples per gesture and 864 `no_gesture` samples. Does the room plan of Section 8 reach this once failed trials and the final demonstration room are left out, and does the target also apply to the training data of each fold (Section 6)? *Decided in:* Sprint 6, with question 2.
+All open questions are decided: question 4 in GES-81 (Section 8), questions 1, 2, 3, 5 and 6 in GES-98 (Section 9).
