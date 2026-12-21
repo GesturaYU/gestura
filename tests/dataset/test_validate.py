@@ -441,3 +441,39 @@ def test_layout_mapping_file_that_contradicts_session_json_fails(session):
     assert not result.passed
     assert any("placement.layout in its session.json is 'two_tables_open_line'" in f.message
                for f in result.findings)
+
+
+# -- length of a continuous recording ------------------------------------------------------------
+def _continuous(folder, seconds_after_check):
+    """Turn the session into a continuous recording that ends `seconds_after_check` after its signal check."""
+    (folder / "trials.csv").unlink()
+
+    def change(s):
+        s.update(session_type="continuous_no_gesture", recorder_code=s["participant_code"],
+                 recorder_in_room=False, other_people_present=False, other_people_count=0)
+        check_end = datetime.fromisoformat(s["signal_check"]["time_utc"].replace("Z", "+00:00")) \
+            + timedelta(seconds=s["signal_check"]["interval_s"])
+        end = check_end + timedelta(seconds=seconds_after_check)
+        s["end_time_utc"] = end.strftime("%Y-%m-%dT%H:%M:%S.") + f"{end.microsecond // 1000:03d}Z"
+    edit_json(folder, change)
+
+
+def _length_warning(report):
+    return [f for f in report.findings if f.level == WARNING and f.field == "end_time_utc"]
+
+
+@pytest.mark.parametrize("seconds", [600.0, 599.5])
+def test_a_full_continuous_recording_gives_no_length_warning(session, seconds):
+    _continuous(session, seconds)  # 599.5 s: within the tolerance for clock adjustments
+    report = validate_session(session)
+    assert report.passed and _length_warning(report) == []
+
+
+def test_a_continuous_recording_stopped_seconds_before_the_end_is_warned_about(session):
+    # The session started 1 s before the 10 s signal check, so it lasts 605 s: more than 600 s,
+    # but the recording after the signal check lasts only 594 s.
+    _continuous(session, 594.0)
+    report = validate_session(session)
+    assert report.passed
+    [warning] = _length_warning(report)
+    assert "594.0 s from the end of the signal check" in warning.message

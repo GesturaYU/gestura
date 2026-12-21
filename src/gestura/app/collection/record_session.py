@@ -192,6 +192,9 @@ def record(args, clock, ui, beep, cfg, plan=None, setup=None, make_source=None, 
             plan = plan or make_trial_plan()
             trials = run_trials(plan, session["session_id"], source, clock, ui, beep, cfg, log,
                                 on_trial=lambda done: write_trials_csv(trials_path, done))
+    except BaseException as e:
+        e.session_folder = folder  # the folder holds what was recorded before the stop
+        raise
     finally:
         source.stop()
         log.extend(source.poll())
@@ -202,8 +205,13 @@ def record(args, clock, ui, beep, cfg, plan=None, setup=None, make_source=None, 
     return folder, session, trials, log
 
 
-INCOMPLETE = (" The continuous recording is not complete: if a session folder was created, do not "
-              "add it to the dataset; record the 10 minutes again.")
+def _incomplete(error):
+    """What to do after a continuous recording stopped early: delete its folder, record again."""
+    folder = getattr(error, "session_folder", None)
+    if folder is None:
+        return " The continuous recording is not complete; no session folder was written. Record it again."
+    return (" The continuous recording is not complete. Delete its session folder, so that it does not "
+            f"end up in the dataset, and record the 10 minutes again:\n  {folder}")
 
 
 def _check_python():
@@ -281,9 +289,9 @@ def main(argv=None):
     except ModuleNotFoundError as e:
         sys.exit(f"{e.name} is not installed; run: python -m pip install -r requirements.txt")
     except (FlowError, ValueError) as e:
-        sys.exit(f"Stopped: {e}" + (INCOMPLETE if continuous else ""))
-    except KeyboardInterrupt:
-        sys.exit("Stopped by the recorder" + (f".{INCOMPLETE}" if continuous
+        sys.exit(f"Stopped: {e}" + (_incomplete(e) if continuous else ""))
+    except KeyboardInterrupt as e:
+        sys.exit("Stopped by the recorder" + (f".{_incomplete(e)}" if continuous
                                               else "; the trials so far are kept."))
     return report(args, folder, session, trials, log)
 

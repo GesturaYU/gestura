@@ -90,8 +90,11 @@ is no `trials.csv`. If a receiver stops sending, the tool says so and goes on wh
 again; the time without packets still counts towards the 10 minutes. After 30 s without packets the
 tool stops. At the end it lists the pauses of 1 s or longer and runs the validator.
 
-A recording that was stopped early is not complete: do not add it to the dataset, record the
-10 minutes again. The validator warns about a continuous recording shorter than 10 minutes.
+A recording that was stopped early (Ctrl+C, no packets, a failed signal check) is not complete.
+The tool then prints its session folder: delete that folder from the recordings folder and record
+the 10 minutes again. A session with only a warning stays in a dataset version (GES-85), so the
+folder must not be left there. The validator warns about a continuous recording shorter than
+10 minutes, measured from the end of the signal check to `end_time_utc`.
 
 For a dry run, add `--session-type continuous_no_gesture` to the command below, with the same code
 for `--participant` and `--recorder`, `--other-people 0` and no `--recorder-in-room`.

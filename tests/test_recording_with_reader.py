@@ -9,6 +9,7 @@ import os
 import queue
 import random
 import threading
+from dataclasses import replace
 import time
 
 import pytest
@@ -290,14 +291,47 @@ def test_cli_records_a_continuous_dry_run(tmp_path, capsys):
     assert not any(f.field == "end_time_utc" for f in report.findings)  # the full 10 minutes
 
 
-def test_a_stopped_continuous_recording_is_reported_as_not_complete(tmp_path, monkeypatch):
-    def stop(*args, **kwargs):
+CONTINUOUS_DRY_RUN = ["--dry-run", "--auto", "--session-type", "continuous_no_gesture", "--participant", "P1",
+                      "--recorder", "P1", "--room", "R1", "--room-type", "campus", "--layout",
+                      "two_tables_open_line", "--other-people", "0"]
+
+
+def _stop_continuous_after(monkeypatch, seconds):
+    """Ctrl+C `seconds` into the 10 minutes: the real recording loop runs, then stops."""
+    from gestura.app.collection import record_session as rs
+
+    def stopped(source, clock, ui, beep, cfg, log):
+        rs.run_continuous.__wrapped__(source, clock, ui, beep, replace(cfg, continuous_s=seconds), log)
         raise KeyboardInterrupt
-    monkeypatch.setattr("gestura.app.collection.record_session.run_continuous", stop)
-    with pytest.raises(SystemExit, match="not complete"):
-        main(["--dry-run", "--auto", "--session-type", "continuous_no_gesture", "--participant", "P1",
-              "--recorder", "P1", "--room", "R1", "--room-type", "campus", "--layout",
-              "two_tables_open_line", "--other-people", "0", "--out", str(tmp_path)])
+
+    stopped.__wrapped__ = rs.run_continuous
+    monkeypatch.setattr(rs, "run_continuous", stopped)
+
+
+@pytest.mark.parametrize("seconds", [5, 300, 595])
+def test_a_stopped_continuous_recording_names_its_folder_and_is_warned_about(tmp_path, monkeypatch, seconds):
+    _stop_continuous_after(monkeypatch, seconds)
+    with pytest.raises(SystemExit) as stop:
+        main(CONTINUOUS_DRY_RUN + ["--out", str(tmp_path)])
+    [folder] = (tmp_path / "sessions").iterdir()
+    message = str(stop.value.code)
+    assert "not complete" in message and "Delete its session folder" in message
+    assert str(folder) in message
+    # the session lasts more than 600 s when stopped 5 s before the end (warm-up and signal check),
+    # but the recording itself does not
+    report = validate_session(folder)
+    [warning] = [f for f in report.findings if f.level == WARNING and f.field == "end_time_utc"]
+    assert f"lasted {seconds:.1f} s from the end of the signal check" in warning.message
+
+
+def test_a_continuous_recording_that_stops_before_its_folder_exists_says_so(tmp_path, monkeypatch):
+    from gestura.app.collection import record_session as rs
+
+    def no_receivers(*args, **kwargs):
+        raise FlowError("No gain warm-up from rx1")
+    monkeypatch.setattr(rs, "new_session", no_receivers)
+    with pytest.raises(SystemExit, match="no session folder was written"):
+        main(CONTINUOUS_DRY_RUN + ["--out", str(tmp_path)])
 
 
 def test_notices_in_a_continuous_recording_do_not_mention_trials(tmp_path):
