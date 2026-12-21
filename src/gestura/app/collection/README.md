@@ -1,11 +1,12 @@
-# Cued-trial recording flow (GES-71, real receivers GES-80)
+# Recording flow: cued trials (GES-71, real receivers GES-80) and continuous recordings
 
 Records one session of scripted trials: push, slow wave, fast wave and no gesture, with the label
-and the cue times saved automatically. The files follow
+and the cue times saved automatically. With `--session-type continuous_no_gesture` it records
+10 minutes of everyday activity instead (see "Continuous recording"). The files follow
 [`docs/csi-session-contract-v1.md`](../../../../docs/csi-session-contract-v1.md) (Section 3) and the
 [recording procedure](https://gestura-se4910.atlassian.net/wiki/spaces/GP/pages/23101469/Recording+Procedure+and+Consent+Form) (GES-73).
 
-## What a session does
+## What a cued session does
 
 1. Creates `sessions/<YYYY-MM-DD>_<session_id>/session.json` before capture.
 2. Waits for the gain warm-up: 100 records from every receiver, counted from the session start
@@ -67,6 +68,37 @@ is not connected stops the tool before any file is written. During the session a
 stall, restart or configuration mismatch is shown, so the recorder can mark the affected trial as
 failed.
 
+## Continuous recording (10 minutes, no trials)
+
+Used only to count unintended triggers (NFR-05), never for training (recording procedure,
+Section 4). In Sprint 6 each member makes one, at the end of a home session, without moving the
+boards. The participant makes the recording, so `--recorder` is the same code as `--participant`:
+
+```
+$env:PYTHONPATH = "src"
+py -m gestura.app.collection.record_session --session-type continuous_no_gesture --setup "<private folder>\setup-R1.json" --out "<private folder>\Gestura CSI Recordings" --participant P1 --recorder P1 --room R1 --room-type residential --layout two_tables_open_line --other-people 0
+```
+
+1. The gain warm-up and the signal check run as in a cued session: keep still, hands outside the line.
+2. The 10 minutes then start at once, without a beep. Do normal everyday things: sit, stand up,
+   walk, talk, pick something up. Do not make a push or a wave in the line between the boards,
+   because everything the recognizer detects in this recording counts as an unintended trigger.
+3. The tool shows the recorded minutes. A long beep marks the end.
+
+The session has its own folder and session id, `session_type` is `continuous_no_gesture`, and there
+is no `trials.csv`. If a receiver stops sending, the tool says so and goes on when packets arrive
+again; the time without packets still counts towards the 10 minutes. After 30 s without packets the
+tool stops. At the end it lists the pauses of 1 s or longer and runs the validator.
+
+A recording that was stopped early (Ctrl+C, no packets, a failed signal check) is not complete.
+The tool then prints its session folder: delete that folder from the recordings folder and record
+the 10 minutes again. A session with only a warning stays in a dataset version (GES-85), so the
+folder must not be left there. The validator warns about a continuous recording shorter than
+10 minutes, measured from the end of the signal check to `end_time_utc`.
+
+For a dry run, add `--session-type continuous_no_gesture` to the command below, with the same code
+for `--participant` and `--recorder`, `--other-people 0` and no `--recorder-in-room`.
+
 ## Dry run (no boards, test data)
 
 From the repository root, with `src` on the Python path:
@@ -104,7 +136,6 @@ placeholders with `provisional: true`.
 
 ## Not yet included
 
-- Continuous `continuous_no_gesture` sessions (10 minutes, no trials).
 - A restart or reconnect inside a cue window is not marked by the flow: the recorder is told and
   marks the trial failed. The events are in `events.ndjson`, so processing (GES-87) can also
   leave out the 100 records after them.

@@ -85,10 +85,11 @@ class ReaderSource:
     """
 
     def __init__(self, session_dir, specs, link, notify: Optional[Callable[[str], None]] = None,
-                 **reader_options):
+                 notice_hint=" - mark the trial it affected as failed (f4 = other)", **reader_options):
         self.receiver_ids = [s.receiver_id for s in specs]
         self.metrics = SessionMetrics(self.receiver_ids)
         self.notify = notify
+        self.notice_hint = notice_hint  # what the recorder should do; empty without trials
         self._queue = queue.SimpleQueue()
         self._capture = CaptureSession(session_dir, specs, link, on_record=self._on_record,
                                        on_event=self._on_event, **reader_options)
@@ -107,8 +108,7 @@ class ReaderSource:
         if kind in RESTART_KINDS:
             self._queue.put(SourceEvent(event["receiver_id"], event["host_monotonic_ns"], "header"))
         if self.notify and kind in NOTICE_KINDS:
-            hint = "" if kind in ("receiver_reconnected", "receiver_resumed") else \
-                " - mark the trial it affected as failed (f4 = other)"
+            hint = "" if kind in ("receiver_reconnected", "receiver_resumed") else self.notice_hint
             self.notify(f"[{event['receiver_id']}] {kind.replace('_', ' ')}{hint}")
 
     # -- source interface (flow thread) ---------------------------------------------------
