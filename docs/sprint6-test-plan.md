@@ -5,8 +5,10 @@ Jira: GES-107. Sprint 6 (14-27 December 2026). Contract:
 [`evaluation-splits-v1.md`](evaluation-splits-v1.md), with the Sprint 6 answers to open questions
 1, 2, 3, 5 and 6 on Confluence ("CSI Evaluation Splits", GES-98).
 
-> **Status: draft.** The checks, testers and commands are filled in. Board pairs and dates are
-> filled in as each check is run; the results are completed at the end of the sprint.
+> **Status: in progress (22 December 2026).** The checks, testers and commands are filled in, and
+> the results of the checks run so far are recorded below. The board pairs of two members and the
+> results of the dataset version, the splits on `csi-v3` and the comparison are added at the end
+> of the sprint.
 
 This plan extends the [Sprint 5 test plan](sprint5-test-plan.md) (GES-91) with the Sprint 6
 checks: the fixed two-table recording setup and the board link checks (GES-98), the table layout
@@ -14,7 +16,8 @@ field (GES-99), the check of the first sessions and the campus reference session
 new dataset version `csi-v3` (GES-104), the held-out day and room splits with the remaining
 leakage checks (GES-100), the Sprint 5 follow-ups (GES-101), the recognizer comparison on
 `csi-v3` (GES-105), the replay of a recorded session into commands (GES-102) and the recognizer
-output in the setup application (GES-106). Check IDs continue from the Sprint 5 plan.
+output in the setup application (GES-106), and the 10-minute continuous recording added to the
+recording flow during the sprint (GES-109). Check IDs continue from the Sprint 5 plan.
 
 The rules of the Sprint 4 and Sprint 5 plans apply unchanged: outcomes are **pass**, **fail**,
 **blocked** or **not run** (with the reason); a hardware check passes only on a run with physical
@@ -26,14 +29,18 @@ Requirement traces follow the Jira issues: GES-98 F5.1, UC20, UC22, FR-30, FR-31
 GES-99 F2.1, UC20, FR-18 to FR-21; GES-100 F5.1, UC22, FR-31; GES-101 D10, D12, FR-30; GES-102 D5,
 F4.1, F4.2, UC10 to UC12, FR-26 to FR-29; GES-103 D6, F2.1, UC20, UC21, NFR-09; GES-104 D6, F2.1,
 F5.1, UC20, UC22, FR-30, NFR-04, NFR-09; GES-105 D4, D7, F3.2, F5.2, UC23, UC24, FR-32, NFR-01 to
-NFR-03; GES-106 D3, D9, F2.5, UC10, UC13, FR-15 to FR-17, FR-29.
+NFR-03; GES-106 D3, D9, F2.5, UC10, UC13, FR-15 to FR-17, FR-29; GES-109 NFR-05 (unintended
+triggers).
 
 ## Recording setup and board pairs
 
 Recording plan agreed in GES-98: every member records 2 sessions in their own home on different
 days, with the two-table setup (each board on its own table at the inner edge, open space under
-the line between them, 1.0 m apart, both boards 0.45 m high) and their own board pair flashed with
-firmware 4d7d4f2. Efecan Cengiz also records the campus reference session (GES-103) in any free
+the line between them, about 1.0 m apart, both boards at the same height) and their own board pair
+flashed with firmware 4d7d4f2. The height is not fixed: it is the height of the recorder's tables,
+measured to the antenna, and a recorder keeps it in all of their sessions (recording procedure v8,
+Section 6). Each member also records one 10-minute continuous recording at the end of one home
+session, without moving the boards (5 in total; procedure Section 4, GES-109). Efecan Cengiz also records the campus reference session (GES-103) in any free
 classroom; each classroom used is a separate room. No day-by-day schedule is fixed: a recorder's
 two home sessions only have to be on different dates (GES-98). This gives 11 sessions in Sprint 6
 and at least 6 rooms (5 residential rooms and at least one classroom). The checklist before each
@@ -42,13 +49,13 @@ session is in the recording procedure (GES-73, Section 6).
 All pairs use one receiver, channel 11, 20 MHz (HT20), ESP-NOW at a configured 100 packets/s and
 921600 baud on the receiver's CH343 port (firmware/README.md), as in Sprint 5.
 
-| ID | Recorder | Room type | Board pair | Firmware | Link check (C20) |
-|---|---|---|---|---|---|
-| HW-S6-EC | Efecan Cengiz | Home, campus (reference) | Sender B1, receiver B2 (the HW-C1 pair of Sprint 5, returned by Mert Aydul); _to confirm that the 2026-12-16 link check used this pair_ | 4d7d4f2 | 2026-12-16 |
-| HW-S6-MA | Mert Aydul | Home | A different pair from Sprint 5 (B1 and B2 went back to Efecan Cengiz); _IDs to fill_ | 4d7d4f2 | _before first session_ |
-| HW-S6-MBD | Mustafa Batu Demir | Home | _to fill_ | 4d7d4f2 | _before first session_ |
-| HW-S6-MD | Muhammet Demir | Home | _to fill_ | 4d7d4f2 | _before first session_ |
-| HW-S6-SG | Sadıkhan Görmüş | Home | _to fill_ | 4d7d4f2 | _before first session_ |
+| ID | Recorder | Room type | Board pair | Height | Firmware | Link check (C20) |
+|---|---|---|---|---|---|---|
+| HW-S6-EC | Efecan Cengiz | Home, campus (reference) | Receiver B2 (GES-98); the sender label is not given in GES-98 (B1 in Sprint 5) | _to fill_ | 4d7d4f2 | 2026-12-16 (home), 2026-12-21 (campus) |
+| HW-S6-MA | Mert Aydul | Home (R2) | Sender B5, receiver B6 (USB serial 5D28131290), new boards; flashed with the firmware of 4d7d4f2 (ESP-IDF v5.5.6, built at e657a56, firmware files unchanged) | 0.38 m | 4d7d4f2 | 2026-12-20 |
+| HW-S6-MBD | Mustafa Batu Demir | Home | _to fill_ | _to fill_ | 4d7d4f2 | _before first session_ |
+| HW-S6-MD | Muhammet Demir | Home | Sender B4, receiver B3 | 0.55 m | 4d7d4f2 | 2026-12-19 |
+| HW-S6-SG | Sadıkhan Görmüş | Home | _to fill_ | _to fill_ | 4d7d4f2 | _before first session_ |
 
 Room and participant codes are kept in the private folder only.
 
@@ -68,8 +75,9 @@ Room and participant codes are kept in the private folder only.
 | C29 | Model tests in CI | GES-101; D10, D12 | `.github/workflows/tests.yml` job with the pinned CPU torch 2.15.0 on a pull request | The tests that need torch run on every pull request, including on Windows, and pass | Repository check | Mustafa Batu Demir | n/a | With the GES-101 PR |
 | C30 | `csi-v2` summary | GES-101; FR-30 | `docs/dataset-versions/csi-v2.md` generated with `python -m gestura.dataset.version` | Content SHA-256 equals the one recorded in the GES-89 models (7b5506d3…); the summary states that the version mixes the single-table and two-table setups | Hardware recording | Mustafa Batu Demir | n/a | With the GES-101 PR |
 | C31 | Recognizer comparison on `csi-v3` | GES-105; FR-32, NFR-01 to NFR-03 | `python -m gestura.evaluation.compare --dataset-version csi-v3` with the three splits and torch 2.15.0 | For each recognizer and split: confusion matrix, macro-F1 from the pooled test predictions of all folds with a 95 % interval that resamples complete test sessions (paired for NFR-03), the difference from the threshold reference, and each fold's result (GES-98, question 5); fixed Sprint 5 settings, validation sessions added to training and listed, no recognizer selected (GES-98); notes derived from the sessions; NFR-01 to NFR-03 not claimed unless measured; `csi-v1` result shown next to it | Hardware recording | Mustafa Batu Demir | n/a | After C24 and C27 |
-| C32 | Replay of a recorded session into commands | GES-102; FR-26 to FR-29, UC10 to UC12 | Tests with synthetic sessions and a fake recognizer; one run on a recorded session with a saved GES-89 recognizer | Gestures reported only above the fixed threshold written in the log; each gesture mapped to the command of the chosen mode; a gesture with no command sends nothing (UC12); the log records the end of each cued trial; no key is sent to the computer | Synthetic + hardware recording | Muhammet Demir | n/a | With the GES-102 PR |
-| C33 | Recognizer output in the setup application | GES-106; FR-15 to FR-17, FR-29 | `python -m gestura.app.setup` with the replay source (GES-102 command log) and with the simulated source | The Listening screen shows the last gesture and its command; pausing listening stops the commands; the simulation still works without a recognizer; tests cover the replay source and the pause | Synthetic + manual UI | Mert Aydul | n/a | With the GES-106 PR |
+| C32 | Replay of a recorded session into commands | GES-102; FR-26 to FR-29, UC10 to UC12 | Tests with synthetic sessions and a fake recognizer; one run on a recorded session with a saved GES-89 recognizer | Gestures reported only at or above the fixed threshold written in the log; one movement gives one gesture (hold-off, default 3 s); each gesture mapped to the command of the chosen mode; a gesture with no command sends nothing (UC12); the log records the end of each cued trial; no key is sent to the computer | Synthetic + hardware recording | Muhammet Demir | n/a | With the GES-102 PR |
+| C33 | Recognizer output in the setup application | GES-106; FR-15 to FR-17, FR-29 | `python -m gestura.app.setup --replay <command log>` (format gestura-command-log, version 1, GES-102) and without `--replay` (simulated source) | The Listening screen shows the last gesture, its command, time and confidence; the room's own mapping gives the command; pausing listening stops the commands; the simulation still works without a recognizer; a log that cannot be replayed stops the app with the reason; tests cover the replay source and the pause | Synthetic + manual UI | Mert Aydul | n/a | With the GES-106 PR |
+| C34 | 10-minute continuous recording | GES-109; NFR-05 | `record_session --session-type continuous_no_gesture` at the end of one home session of each member, boards not moved | Signal check passes; 10 minutes of everyday activity recorded from the end of the signal check, no `trials.csv`; pauses of 1 s or longer listed; validator PASS (it warns about a recording shorter than 10 minutes); a recording stopped early is deleted and recorded again | Hardware | Each recorder | Own pair | At the end of one home session |
 
 If the GES-102 replay is not ready by the end of the sprint, C33 is run with the simulated source
 and the documented replay interface only, and the connection to the real replay moves to Sprint 7
@@ -91,39 +99,48 @@ folder is the "Gestura CSI Recordings" folder (contract Section 4); its paths ar
 | C28 | `python -m pytest tests/models` on Windows with torch 2.15.0 CPU |
 | C29 | Open a pull request to main; the "Tests" checks appear on it |
 | C31 | `python -m gestura.evaluation.compare "<private folder>\Gestura CSI Recordings" --dataset-version csi-v3` (options in `src/gestura/evaluation/README.md`) |
-| C32 | The GES-102 command-line tool (see its README); `python -m pytest` on its tests |
-| C33 | `python -m gestura.app.setup` (see `src/gestura/app/setup/README.md` for the replay option); `python -m pytest tests/app_setup` |
+| C32 | `python -m gestura.runtime.replay "<session folder>" --model "<saved run folder>" --out "<private folder>\commands.ndjson"` (`src/gestura/runtime/README.md`); `python -m pytest tests/runtime` |
+| C33 | `python -m gestura.app.setup --replay "<private folder>\commands.ndjson"` (`src/gestura/app/setup/README.md`); `python -m pytest tests/app_setup` |
+| C34 | `python -m gestura.app.collection.record_session --session-type continuous_no_gesture` with the options of the cued session (`src/gestura/app/collection/README.md`, "Continuous recording") |
 
 ## Results
 
+Results recorded up to 22 December 2026. Session ids are given only where they are already in
+Jira; participant and room codes stay in the private folder.
+
 | ID | Outcome | Date | Configuration | Result |
 |---|---|---|---|---|
-| C20 | in progress: 1 of 5 pairs pass | 2026-12-16 | HW-S6-EC | Efecan Cengiz's pair: 90.4 packets/s, 0.66 % loss (GES-98 comment). The other four pairs: not run yet, due before each recorder's first session. |
-| C21 | not run | | | GES-99 not started. |
-| C22 | not run | | | No Sprint 6 session recorded yet. |
-| C23 | not run | | | |
-| C24 | not run | | | Waits for the Sprint 6 sessions. |
-| C25 | not run | | | GES-100 not started. |
-| C26 | not run | | | GES-100 not started. |
-| C27 | not run | | | Waits for C24. |
-| C28 | not run | | | GES-101 not started. |
-| C29 | not run | | | GES-101 not started. |
-| C30 | not run | | | GES-101 not started. |
+| C20 | 3 of 5 pairs pass; 2 not run yet | 2026-12-16 to 2026-12-21 | HW-S6-EC, HW-S6-MD, HW-S6-MA | HW-S6-EC: 90.4 packets/s, 0.66 % loss (home, 16 Dec); 90.9 packets/s, 0.11 % loss (campus, 21 Dec). HW-S6-MD: 90.9 packets/s, 0.13 % loss, no disconnects. HW-S6-MA: 91.03 packets/s, 0.0 % loss (0 of 5462 ids missing over 60 s), measured with the reader and `gestura.acquisition.metrics`. HW-S6-MBD and HW-S6-SG: not run yet (GES-98 comments). |
+| C21 | pass | 2026-12-18 | PR #30 at main fe274b5 | Schema 1.2.0 with `placement.layout` (`two_tables_open_line`, `single_table`); the validator rejects a missing or unknown layout in 1.2.0 sessions; 1.1.0 sessions stay valid with the private mapping file. Windows: 415 passed; macOS and Ubuntu in CI (GES-99 comment). |
+| C22 | 2 recorders: pass; 3 not run yet | 2026-12-19 to 2026-12-22 | HW-S6-MD, HW-S6-MA | HW-S6-MD: both home sessions pass the validator (GES-98 comment). HW-S6-MA: S20261220-192311 validator PASS, alignment OK, 90.78 packets/s, 0.24 % loss, `placement` as in the checklist (two_tables_open_line, 1.0 m, both 0.38 m), 48 of 50 trials accepted (2 `wrong_gesture`); second session S20261222-082038 validator PASS, 90.98 packets/s, 0.02 % loss, 50 of 50 accepted (GES-103 comments). The check of each first session by the GES-103 owner is not yet reported. |
+| C23 | recorded; result not reported | 2026-12-21 | HW-S6-EC | The campus reference session was recorded on 21 Dec (standup log); its checks are not yet in GES-103. |
+| C24 | not run | | | Waits for the Sprint 6 sessions of two members (GES-104 in progress). |
+| C25 | pass (review) | 2026-12-22 | PR #34 | Held-out day and room folds added; reviewed and approved in PR #34. Not merged yet. |
+| C26 | pass (review) | 2026-12-22 | PR #34 | Leakage checks 3, 4, 6 and 7 added; check 6 compares only the major schema version (1.1.0 and 1.2.0 together), confirmed in the review. |
+| C27 | partly run | 2026-12-22 | PR #34, HW-S6-MD sessions | The split tool on one member's Sprint 6 sessions: the held-out day fold trains on the first day and tests on the second; the continuous recording is left out (GES-100 review). The run on `csi-v3` waits for C24. |
+| C28 | pass | 2026-12-22 | PR #32, main 1134c80 | `atol=1e-3` with a comment giving the solver tolerance (torch 2.15.0+cpu on Windows: probabilities differ by 2.8e-4); the Windows `models` job, which runs `tests/models`, passed on PR #35. |
+| C29 | pass | 2026-12-22 | PR #32; PR #35 checks | New `models` job (Python 3.13, CPU torch 2.15.0) runs `pytest tests/models` on Ubuntu and Windows on every pull request; both passed on PR #35. |
+| C30 | pass | 2026-12-22 | PR #32 | `docs/dataset-versions/csi-v2.md`: content SHA-256 7b5506d3…, as in the GES-89 models; the summary states that the version mixes the single-table and two-table setups. |
 | C31 | not run | | | Waits for C24 and C27. |
-| C32 | not run | | | GES-102 not started. |
-| C33 | not run | | | GES-106 not started. |
+| C32 | pass (synthetic); recorded sessions: replay runs, recognition weak | 2026-12-20 to 2026-12-22 | PR #31, main c5c0b8d | Synthetic sessions and a fake recognizer: tests pass, CI on Windows, macOS and Ubuntu. Replay with the saved CNN (csi-v2) on one member's two home sessions ran without errors; 76 % and 58 % of the cue windows correct, all pushes classified as slow waves; the same errors appear without the replay, so they come from the model (GES-102 comments). The hold-off limit and the broken-line error were added after the review. |
+| C33 | pass (synthetic); real log not run | 2026-12-22 | PR #35 at aa33802 | 18 new tests (log, player, room mapping, pause, another mode, leaving the screen, simulation without a replay, bad log); one writes a log with the real GES-102 replay of a synthetic session. `tests/app_setup` and `tests/runtime`: 87 passed on Windows (Python 3.14); full suite 531 passed, 8 skipped on Linux (Python 3.13); all 5 CI checks of PR #35 pass. Not yet run with a command log of a real recorded session. |
+| C34 | 2 of 5 recorders: pass; 3 not run yet | 2026-12-20, 2026-12-22 | HW-S6-MD, HW-S6-MA | HW-S6-MD: S20261220-200647 validator PASS with 0 warnings, 90.6 packets/s, 0.48 % loss (GES-109). HW-S6-MA: S20261222-082924, recorded right after the second home session, validator PASS, 90.98 packets/s, 0.01 % loss, no pauses of 1 s or longer. |
 
 ## Platform differences found in Sprint 6
 
 | Platform | Difference | Check | Resolution |
 |---|---|---|---|
-| Windows, torch 2.15.0 CPU | The Mantis frozen-mode test against the scikit-learn reference failed with the old tolerance | C28 | Tolerance set to the solver's stopping tolerance (`atol=1e-3`) in GES-101 |
+| Windows, torch 2.15.0 CPU | The Mantis frozen-mode test against the scikit-learn reference failed with the old tolerance (probabilities differ by 2.8e-4) | C28 | Tolerance set to the solver's stopping tolerance (`atol=1e-3`) in GES-101 |
+| Windows PowerShell | `.venv\Scripts\Activate.ps1` is refused where running scripts is disabled | C20, C22 | Call `.venv\Scripts\python.exe` directly; no activation needed |
+| Windows, global Python 3.12 | The recording tool refuses Python 3.12 on Windows (15 ms host timestamps) | C22 | Use the project's `.venv` (Python 3.13 or newer) |
 
 ## Problems found by these checks
 
 | Found in | Problem | Resolution |
 |---|---|---|
-| | | |
+| C22, HW-S6-MD | The session id uses the UTC date, so two sessions recorded on 19 and 20 Dec local time both show 20261219 | Not a problem: the held-out day split uses `recording_date` (local date); confirmed in GES-98. The two sessions are 42 minutes apart across midnight, so GES-105 marks that room's held-out day result as recorded under almost the same conditions |
+| C32 | The saved CNN (csi-v2) classifies all pushes of the new home sessions as slow waves; many gestures are reported between trials | Model result, not a replay error (same errors without the replay). Reported in GES-102; the comparison on `csi-v3` is C31 |
+| C33, review of PR #31 | The command log reader named no file or line for a broken line | Fixed in GES-102 before the merge (f442c13) |
 
 ## Open items of the Sprint 5 plan
 
@@ -131,5 +148,5 @@ folder is the "Gestura CSI Recordings" folder (contract Section 4); its paths ar
 |---|---|
 | Split on the two recorded sessions (C18) | Done in the GES-90 official run on `csi-v1` (2026-12-13): two held-out participant folds, both passing leakage checks 1, 2 and 5 (GES-90 Jira comment; Confluence "Sprint 5 Recognizer Comparison (GES-90)"). |
 | Model comparison (GES-90) | Merged in PR #29. Repeated on `csi-v3` with all three splits in C31. |
-| CI: CPU torch job, required status check, run on push to main | CPU torch job: C29 (GES-101). Required check and earlier pull requests: GES-108. |
+| CI: CPU torch job, required status check, run on push to main | CPU torch job: done (C29, GES-101). Main now needs an approving review before a merge; the required status check and earlier pull requests are GES-108. A replay test that does not run in CI is GES-110. |
 | Cue beeps on Windows | Documented in the collection README (GES-95, PR #27). |
