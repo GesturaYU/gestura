@@ -1072,7 +1072,11 @@ def test_frozen_without_validation_is_the_sklearn_scaler_and_regression_with_the
     reference.fit(scaler.transform(e_train), targets)
     x_test = _windows(2)
     expected = reference.predict_proba(scaler.transform(embed(x_test).double().numpy()))
-    np.testing.assert_allclose(rec.predict_proba(x_test), expected, atol=1e-5)
+    # lbfgs stops at sklearn's default tol=1e-4, so a ~3e-7 difference between the
+    # embeddings the recognizer was fitted on and the ones recomputed here moves its
+    # stopping point (torch 2.15.0+cpu on Windows: probabilities differ by 2.8e-4).
+    # 1e-3 matches the solver tolerance; it is not an exact equality.
+    np.testing.assert_allclose(rec.predict_proba(x_test), expected, atol=1e-3)
 
 
 def test_without_validation_the_projection_and_scaler_come_from_the_training_windows():

@@ -26,7 +26,7 @@ src/gestura/
   models/        model definitions and the threshold baseline
   training/      training and fine-tuning
   evaluation/    metrics and analysis (now: feasibility analysis scripts)
-  runtime/       real-time service: receivers -> model -> commands
+  runtime/       real-time service: receivers -> model -> commands (now: replay of a recorded session)
   app/
     collection/  data collection and labeling app
     setup/       setup app

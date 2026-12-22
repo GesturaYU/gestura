@@ -272,6 +272,23 @@ def _window(stream, start_ns, end_ns, cfg):
     return out, None
 
 
+def window_at(session, start_ns, end_ns, cfg=WindowConfig()):
+    """One window of all receivers over [start_ns, end_ns) on the host monotonic clock.
+
+    Returns (amplitude of shape (receivers, steps, subcarriers), None), or (None, reason) with a
+    reason of SKIP_REASONS when a receiver's part cannot be trusted. The same steps as
+    make_windows, for any time span, not only a cue window: the replay of a recorded session
+    (runtime/replay.py, GES-102) slides it over the whole session.
+    """
+    per_rx = []
+    for stream in session.receivers.values():
+        w, reason = _window(stream, start_ns, end_ns, cfg)
+        if reason:
+            return None, reason
+        per_rx.append(w)
+    return np.stack(per_rx), None
+
+
 def make_windows(session, cfg=WindowConfig()):
     """Labeled windows of one session; failed trials and untrustworthy windows are left out."""
     rids = tuple(session.receivers)
@@ -286,16 +303,11 @@ def make_windows(session, cfg=WindowConfig()):
             skipped.append({"session_id": session.session_id, "trial_id": tid, "reason": "short_cue"})
             continue
         for a, b in _segments(cue_start, cue_end, cfg):
-            per_rx, reason = [], None
-            for rid in rids:
-                w, reason = _window(session.receivers[rid], a, b, cfg)
-                if reason:
-                    break
-                per_rx.append(w)
+            x, reason = window_at(session, a, b, cfg)
             if reason:
                 skipped.append({"session_id": session.session_id, "trial_id": tid, "reason": reason})
                 continue
-            xs.append(np.stack(per_rx))
+            xs.append(x)
             sids.append(session.session_id)
             tids.append(tid)
             labels.append(t["class_label"])
