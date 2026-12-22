@@ -40,9 +40,9 @@ Package versions of new dependencies are pinned. `pandas` stays below 3.0 becaus
 
 Every pull request to `main` runs the tests with GitHub Actions ([`.github/workflows/tests.yml`](.github/workflows/tests.yml)): `python -m pytest -rs` with Python 3.13 on Linux, Windows and macOS. The result appears in the checks of the pull request, and the workflow can also be started by hand from the Actions tab.
 
-- The workflow installs `requirements.txt` only. On Linux it also installs the Qt system libraries, and Qt runs without a display (`QT_QPA_PLATFORM=offscreen`).
+- The `pytest` job installs `requirements.txt` only. On Linux it also installs the Qt system libraries, and Qt runs without a display (`QT_QPA_PLATFORM=offscreen`).
 - No test needs a real receiver: the reader and recording tests use fake serial ports. A test that needs a specific operating system is skipped with a reason, not failed (`pytest.mark.skipif(..., reason=...)`), for example the pseudo-terminal test on Windows and the drive-letter tests on Linux and macOS. `-rs` prints these reasons in the log.
-- `requirements-models.txt` (torch, mantis-tsfm) is not installed in CI. Tests that need these packages must skip when they are missing, for example with `pytest.importorskip("torch")`, and the pull request description states where they were run.
+- A second job, `models`, runs on Linux and Windows: it installs torch 2.15.0 (CPU build) and `requirements-models.txt` and runs `tests/models`. The `pytest` job does not install them, so tests that need them must skip when the packages are missing, for example with `pytest.importorskip("torch")`. Tests that need the real Mantis weights still skip.
 - Fix a failing run before you request a review.
 
 ## Workflow: GitHub Flow
