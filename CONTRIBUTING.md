@@ -42,7 +42,7 @@ Every pull request to `main` runs the tests with GitHub Actions ([`.github/workf
 
 - The `pytest` job installs `requirements.txt` only. On Linux it also installs the Qt system libraries, and Qt runs without a display (`QT_QPA_PLATFORM=offscreen`).
 - No test needs a real receiver: the reader and recording tests use fake serial ports. A test that needs a specific operating system is skipped with a reason, not failed (`pytest.mark.skipif(..., reason=...)`), for example the pseudo-terminal test on Windows and the drive-letter tests on Linux and macOS. `-rs` prints these reasons in the log.
-- A second job, `models`, runs on Linux and Windows: it installs torch 2.15.0 (CPU build) and `requirements-models.txt` and runs `tests/models`. The `pytest` job does not install them, so tests that need them must skip when the packages are missing, for example with `pytest.importorskip("torch")`. Tests that need the real Mantis weights still skip.
+- A second job, `models`, runs on Linux and Windows: it installs torch 2.15.0 (CPU build) and `requirements-models.txt` and runs `tests/models` and `tests/runtime/test_replay_with_cnn.py`. The `pytest` job does not install them, so tests that need them must skip when the packages are missing, for example with `pytest.importorskip("torch")`. A new test outside `tests/models` that needs torch must also be added to the command of the `models` job, otherwise no job runs it. Tests that need the real Mantis weights still skip.
 - Fix a failing run before you request a review.
 
 ## Workflow: GitHub Flow
