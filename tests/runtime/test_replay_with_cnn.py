@@ -1,7 +1,8 @@
 """GES-102: the replay with a real saved CNN run (GES-89), trained on a synthetic session.
 
-Needs torch (requirements-models.txt); skipped without it, also in CI (CONTRIBUTING.md). It checks
-that a saved run loads and runs, not how well it recognizes: the network is tiny and barely trained.
+Needs torch (requirements-models.txt); skipped without it. In CI the `models` job runs it
+(CONTRIBUTING.md). It checks that a saved run loads and runs, not how well it recognizes: the
+network is tiny and barely trained.
 """
 import json
 

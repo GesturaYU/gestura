@@ -85,5 +85,5 @@ jobs:
         run: python -c "import sys, torch, sklearn, numpy; print('python', sys.version); print('torch', torch.__version__); print('sklearn', sklearn.__version__); print('numpy', numpy.__version__)"
 
       - name: Run the model tests
-        # All model tests; -rs prints the reason of every skipped test.
-        run: python -m pytest -rs tests/models
+        # All model and runtime tests (GES-110); -rs prints the reason of every skipped test.
+        run: python -m pytest -rs tests/models tests/runtime
