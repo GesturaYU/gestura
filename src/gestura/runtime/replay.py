@@ -251,8 +251,18 @@ def write_command_log(path, lines):
 
 def read_command_log(path):
     """(header, events, summary) of a command log written by this module (for GES-106 and checks)."""
+    lines = []
     with open(path, encoding="utf-8") as f:
-        lines = [json.loads(line) for line in f if line.strip()]
+        for line_no, line in enumerate(f, start=1):
+            if not line.strip():
+                continue
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError as err:
+                raise ValueError(f"{path}, line {line_no}: not valid JSON ({err})") from err
+            if not isinstance(entry, dict):
+                raise ValueError(f"{path}, line {line_no}: not a JSON object")
+            lines.append(entry)
     if not lines or lines[0].get("kind") != "replay_started" or lines[0].get("format") != LOG_FORMAT:
         raise ValueError(f"{path} is not a {LOG_FORMAT} file")
     if lines[0].get("version") != LOG_VERSION:

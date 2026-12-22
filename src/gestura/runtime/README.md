@@ -38,7 +38,10 @@ python -m gestura.runtime.replay "<recordings>\sessions\<session folder>" --mode
    probability is **at least the threshold**; `no_gesture` is never reported. A gesture is known
    when its window is complete, so its time is the end of the window.
 3. After a reported gesture, no other gesture is reported for `--hold-off` seconds, so that one
-   movement seen by several overlapping windows gives one command.
+   movement seen by several overlapping windows gives one command. The limit of this rule: of two
+   real gestures less than the hold-off (3 s by default) apart, only the first one may be
+   reported. The trials of a cued session are further apart, so this matters for the live service
+   (for example two quick "next slide" gestures), not for the replay of a cued session.
 4. The gesture is turned into the command of the mode with the default mapping of the SoW (the
    same mapping the setup application starts from, `app/setup/model.py`):
 
@@ -64,8 +67,10 @@ the same way, replaying a session the model was trained on says nothing about ne
 
 The command log (format `gestura-command-log`, version 1) is a UTF-8 text file with one JSON object
 per line, in time order. `read_command_log(path)` returns `(header, events, summary)` and refuses
-other files, other versions and a log whose replay did not finish. The setup application can
-show its gestures and commands (GES-106).
+other files, other versions and a log whose replay did not finish; for a broken line it names the
+file and the line number. The setup application (GES-106) uses only the gestures of the log and
+turns them into commands with the room's own mapping; the commands in the log belong to the
+`--mode` of the replay.
 
 **First line, `"kind": "replay_started"`:**
 

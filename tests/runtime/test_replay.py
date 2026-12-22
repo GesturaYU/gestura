@@ -296,6 +296,19 @@ def test_other_files_are_not_read_as_a_command_log(tmp_path, lines, message):
         read_command_log(path)
 
 
+@pytest.mark.parametrize("broken, message", [
+    ('{"kind": "gesture", "gest', "not valid JSON"),  # cut off in the middle of a line
+    ("[1, 2]", "not a JSON object"),
+])
+def test_read_command_log_names_the_file_and_the_line_of_a_broken_line(tmp_path, broken, message):
+    path = tmp_path / "log.ndjson"
+    first = json.dumps({"kind": "replay_started", "format": "gestura-command-log", "version": 1})
+    path.write_text(f"{first}\n\n{broken}\n", encoding="utf-8")  # the blank line counts too
+    with pytest.raises(ValueError, match=message) as err:
+        read_command_log(path)
+    assert str(err.value).startswith(f"{path}, line 3: ")
+
+
 # -- saved recognizer -----------------------------------------------------------------------
 def test_load_recognizer_needs_a_saved_cnn_or_mantis_run(tmp_path, monkeypatch):
     with pytest.raises(FileNotFoundError, match="run.json is missing"):
