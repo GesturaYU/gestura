@@ -7,7 +7,8 @@ import numpy as np
 import pytest
 
 from gestura.dataset.validate import validate_session
-from gestura.processing import Normalizer, SUBCARRIERS, WindowConfig, Windows, load_session, load_windows, make_windows
+from gestura.processing import (Normalizer, SUBCARRIERS, WindowConfig, Windows, load_session, load_windows,
+                                make_windows, window_at)
 from gestura.processing.__main__ import _inside, main
 from gestura.processing.synthetic import make_synthetic_session
 from gestura.processing.windows import amplitude
@@ -252,3 +253,19 @@ def test_a_continuous_recording_gives_no_windows_and_does_not_stop_the_dataset(t
 @pytest.mark.skipif(os.name != "nt", reason="drive letters exist only on Windows")
 def test_output_on_another_drive_is_outside_the_repository():
     assert _inside(r"Z:\data\w.npz", r"C:\repo") is False
+
+
+def test_window_at_gives_the_window_of_any_time_span(session_dir):
+    """GES-102 slides window_at over the whole session; on a cue window it equals make_windows."""
+    s = load_session(session_dir)
+    w = make_windows(s)
+    t = s.trials[0]
+    a, b = int(t["cue_start_monotonic_ns"]), int(t["cue_start_monotonic_ns"]) + int(3e9)
+    x, reason = window_at(s, a, b)
+    assert reason is None and x.shape == (1, 150, 52)
+    np.testing.assert_array_equal(x, w.X[0])
+    x, reason = window_at(s, a + int(1.3e9), b + int(1.3e9))  # between two cues
+    assert reason is None and x.shape == (1, 150, 52)
+    first = int(s.receivers["rx1"].host_ns[0])
+    assert window_at(s, first, first + int(3e9)) == (None, "warm_up")
+    assert window_at(s, first - int(10e9), first - int(7e9)) == (None, "no_packets")
