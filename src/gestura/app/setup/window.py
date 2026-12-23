@@ -10,10 +10,12 @@ of the screen and in README.md):
 
 The rules are in model.py; this module only shows them. The device connection and the controlled
 application are passed in (simulated.py in the prototype), so the real ones can replace them.
+The recognized gestures come from the "Prototype: simulate" buttons or, with a replay log
+(GES-106, sources.py), from a recorded session replayed in time order.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QElapsedTimer, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (QButtonGroup, QComboBox, QFormLayout, QHBoxLayout, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QPushButton,
@@ -22,6 +24,7 @@ from PySide6.QtWidgets import (QButtonGroup, QComboBox, QFormLayout, QHBoxLayout
 from gestura.app.setup.model import (COMMANDS, GESTURE_NAMES, GESTURES, MODES, RECEIVER_IDS, Listening,
                                      MappingError, RoomStore)
 from gestura.app.setup.simulated import SimulatedDevices, SimulatedTarget
+from gestura.app.setup.sources import ReplayPlayer
 
 TITLE_FONT = QFont()
 TITLE_FONT.setPointSize(16)
@@ -363,7 +366,8 @@ class ListeningScreen(Screen):
         self.mapping.setStyleSheet("color: gray;")
         self.body.addWidget(self.mapping)
         sim_row = QHBoxLayout()
-        sim_row.addWidget(QLabel("Prototype: simulate"))
+        self.sim_label = QLabel("Prototype: simulate")
+        sim_row.addWidget(self.sim_label)
         self.gesture_buttons = {}
         for g in GESTURES:
             b = QPushButton(GESTURE_NAMES[g])
@@ -372,6 +376,28 @@ class ListeningScreen(Screen):
             sim_row.addWidget(b)
         sim_row.addStretch(1)
         self.body.addLayout(sim_row)
+        # GES-106: gestures from a recorded session (sources.py), instead of the buttons above.
+        self.replay = app.replay
+        self.player = ReplayPlayer(self.replay) if self.replay is not None else None
+        self.clock = QElapsedTimer()
+        self.timer = QTimer(self)
+        self.timer.setInterval(100)
+        self.timer.timeout.connect(self._tick)
+        replay_row = QHBoxLayout()
+        self.replay_status = QLabel("")
+        self.replay_restart = QPushButton("Replay again")
+        self.replay_restart.clicked.connect(self._restart_replay)
+        replay_row.addWidget(self.replay_status, 1)
+        replay_row.addWidget(self.replay_restart)
+        self.body.addLayout(replay_row)
+        self.replay_note = QLabel("")
+        self.replay_note.setWordWrap(True)
+        self.replay_note.setStyleSheet("color: gray;")
+        self.body.addWidget(self.replay_note)
+        for w in [self.sim_label, *self.gesture_buttons.values()]:
+            w.setVisible(self.replay is None)
+        for w in (self.replay_status, self.replay_restart, self.replay_note):
+            w.setVisible(self.replay is not None)
         buttons = QHBoxLayout()
         self.back = QPushButton("Mode and gestures")
         self.toggle = QPushButton("")
@@ -389,13 +415,43 @@ class ListeningScreen(Screen):
         self.recognized.setText("Waiting for a gesture ...")
         names = [f"{GESTURE_NAMES[g]}: {c}" for c, g in room.mapping().items()]
         self.mapping.setText(f"{room.name}, {room.mode} mode.  " + "   ".join(names))
+        if self.replay is not None:
+            note = (f"Replay of a recorded session ({self.replay.session_id}), not the live service: "
+                    "no key is sent to the computer. The commands follow this room's mapping.")
+            if self.replay.mode and self.replay.mode != room.mode:
+                note += f" The log was made in the {self.replay.mode} mode; its commands are not used."
+            self.replay_note.setText(note)
+            self._restart_replay()
         self._update()
 
-    def on_gesture(self, gesture):
+    def on_gesture(self, gesture, event=None):
+        """A recognized gesture: from a simulate button, or `event` (ReplayGesture) of a replay."""
         result = self.listening.on_gesture(gesture)
         if result is not None:
-            self.recognized.setText(result.text())
+            text = result.text()
+            if event is not None:
+                text += f"   (replay, {event.t_s:.1f} s"
+                text += f", confidence {event.confidence:.2f})" if event.confidence is not None else ")"
+            self.recognized.setText(text)
         self._update()
+
+    def advance_replay(self, to_s):
+        """Play the replay up to `to_s` seconds (called by the timer; the tests call it directly)."""
+        for event in self.player.advance(to_s):
+            self.on_gesture(event.gesture, event)
+        self.replay_status.setText(self.player.status())
+        if self.player.finished:
+            self.timer.stop()
+
+    def _tick(self):
+        self.advance_replay(self.clock.elapsed() / 1000.0)
+
+    def _restart_replay(self):
+        self.player.restart()
+        self.recognized.setText("Waiting for a gesture ...")
+        self.replay_status.setText(self.player.status())
+        self.clock.start()
+        self.timer.start()
 
     def _toggle(self):
         if self.listening.active:
@@ -406,6 +462,7 @@ class ListeningScreen(Screen):
 
     def _back(self):
         self.listening.pause()
+        self.timer.stop()
         self.app.show_mode(self.listening.room)
 
     def _update(self):
@@ -417,10 +474,15 @@ class ListeningScreen(Screen):
 
 
 class SetupWindow(QMainWindow):
-    """The four screens. `devices` and `target` default to the simulated ones (simulated.py)."""
+    """The four screens. `devices` and `target` default to the simulated ones (simulated.py).
 
-    def __init__(self, rooms_path, devices=None, target=None):
+    With `replay` (a ReplayLog from sources.load_replay, GES-106) the Listening screen takes its
+    gestures from a recorded session instead of the "Prototype: simulate" buttons.
+    """
+
+    def __init__(self, rooms_path, devices=None, target=None, replay=None):
         super().__init__()
+        self.replay = replay
         self.setWindowTitle("Gestura setup (prototype)")
         self.resize(640, 480)
         self.store = RoomStore(rooms_path)
