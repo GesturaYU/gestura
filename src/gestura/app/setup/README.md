@@ -1,4 +1,4 @@
-# Setup application prototype (GES-93)
+# Setup application prototype (GES-93, recognizer output GES-106)
 
 A clickable prototype of the setup application for the core flows of the three happy paths
 (SoW, Happy Paths section): Murat sets up a classroom and changes slides, Elif opens her ready
@@ -20,6 +20,26 @@ python -m gestura.app.setup
 With `src` on the Python path (`PYTHONPATH=src` on macOS and Linux, `set PYTHONPATH=src` on
 Windows). The saved rooms are kept in the user's application data folder (`rooms.json`), not in
 the repository; `--rooms <file>.json` uses another file, for example for a demonstration.
+
+**Show a recorded session (GES-106).** With `--replay` the Listening screen takes its gestures
+from a recorded session instead of the "Prototype: simulate" buttons:
+
+```
+python -m gestura.runtime.replay "<recordings>\sessions\<session folder>" --model "<saved run folder>" --out "<private folder>\commands.ndjson"
+python -m gestura.app.setup --replay "<private folder>\commands.ndjson"
+```
+
+The first command (GES-102, `src/gestura/runtime/README.md`) replays the session through a saved
+recognizer and writes a command log; the second plays the log's gestures in their recorded time
+order when listening starts. The screen shows each gesture with its time in the session and the
+recognizer's confidence, the progress of the replay, and "Replay again". Only the gestures are
+taken from the log: the room's own mapping gives the command (so a swapped gesture is followed),
+a gesture with no command in the mode sends nothing (FR-29), and nothing is sent while listening is
+paused (FR-16). If the log was made in another mode, the screen says so; its commands are not
+used. A log that cannot be read (another format or version, a replay that did not finish, an
+unknown gesture, gestures out of time order) stops the application with the reason before the
+window opens. **This is a replay, not the live service:** no key is sent to the computer. Without
+`--replay` the simulate buttons work as before.
 
 **A damaged rooms file** does not stop the application. A file that is not valid JSON or does
 not hold a list of rooms is read as empty; a room without a name, or a second room with the same
@@ -53,7 +73,7 @@ two commands exchange their gestures, and no gesture triggers two commands.
 | Part | In the prototype | Later |
 |---|---|---|
 | Device connection | "Prototype: connect" buttons (`SimulatedDevices`) | The host reader's receiver check (GES-69) |
-| Recognizer | "Prototype: simulate" buttons for push, slow wave and fast wave | The real-time service (runtime/) with a trained model |
+| Recognizer | "Prototype: simulate" buttons for push, slow wave and fast wave, or the gestures of a recorded session replayed through a saved model (`--replay`, GES-106) | The real-time service (runtime/) with a trained model and live receivers |
 | Controlled application | A text: slide number, recipe step or track (`SimulatedTarget`) | Key presses to the active application (pynput, FR-28) |
 
 The rules (rooms, modes, mapping, pause, gesture without a command) are in `model.py`, which has
@@ -69,8 +89,14 @@ HP-Z0a, HP-Z0b) are not part of this prototype.
 - `model.py`: rooms and their JSON file (with the checks for a damaged file), modes, default
   mapping, mapping changes (FR-13, FR-14), listening (FR-15 to FR-17, FR-29).
 - `simulated.py`: the simulated device connection and controlled application.
+- `sources.py`: the replay of a command log (GES-106): `load_replay` and `ReplayPlayer`, without Qt.
 - `window.py`: the four screens.
 - `__main__.py`: `python -m gestura.app.setup`.
 - Tests: `tests/app_setup/test_setup_model.py` (rules, without Qt) and
   `tests/app_setup/test_setup_window.py` (the three happy paths through the screens; Qt runs
   offscreen, skipped where PySide6 is not installed).
+- Tests of the replay (GES-106): `tests/app_setup/test_setup_sources.py` (the log, the player and the
+  room mapping, without Qt; one test writes a log with the real GES-102 replay of a synthetic
+  session) and `tests/app_setup/test_setup_window_replay.py` (the Listening screen with a replay:
+  gestures and commands, pause, another mode, leaving the screen, the simulation without a replay,
+  and a log that cannot be replayed).
