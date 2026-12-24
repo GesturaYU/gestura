@@ -4,9 +4,10 @@ Implements the comparison of docs/evaluation-splits-v1.md for the held-out parti
 (Section 2.2) on a named dataset version (GES-85, FR-30): gestura.dataset.version.load_version
 first checks the files of the version against versions/<name>.json and gives its session
 folders; sessions under the root that are not in the version are not used. The folds come
-from gestura.evaluation.splits and pass leakage checks 1, 2 and 5 (Section 5) twice, on the
+from gestura.evaluation.splits and pass the leakage checks of Section 5 twice, on the
 accepted trials before any window is made and on the trials of the windows actually used,
-before any recognizer is trained. A fold that fails gives no result and is kept with its
+before any recognizer is trained; the second time check 7 also verifies that the recognizers
+are fitted on training sessions only. A fold that fails gives no result and is kept with its
 failures.
 
 Sprint 5 settings (Section 8 and the Confluence page "Sprint 5 Fixed Model Settings"): the
@@ -212,6 +213,20 @@ def _skipped(windows, test_ids):
     return {reason: counts.get(reason, 0) for reason in SKIP_REASONS}
 
 
+def _window_failures(fold, sessions, sides):
+    """The leakage checks on the trials of the windows of each side, before any training.
+
+    Check 7 records what the recognizers are fitted on: the sessions of the training windows
+    (there is no Normalizer). A fold without training or test windows is not usable (check 0).
+    """
+    empty = tuple(splits.CheckFailure(0, f"the fold is not usable: no {side} windows")
+                  for side in ("train", "test") if len(sides[side]) == 0)
+    fitted = {"recognizer": tuple(dict.fromkeys(str(s) for s in sides["train"].session_id))}
+    return splits.leakage_failures(
+        fold, sessions, {side: splits.window_trials(w) for side, w in sides.items()},
+        fitted=None if empty else fitted) + empty
+
+
 def compare(root, dataset_version: str, make: Callable | None = None,
             models: Sequence[str] = MODELS, seeds: Mapping[str, Sequence[int]] | None = None,
             mantis_weights=None) -> Comparison:
@@ -267,10 +282,7 @@ def compare(root, dataset_version: str, make: Callable | None = None,
         sides = {"train": windows.of_sessions(fold.train_ids),
                  "validation": windows.of_sessions(fold.validation_ids),
                  "test": windows.of_sessions(fold.test_ids)}
-        failures = splits.leakage_failures(
-            fold, sessions, {side: splits.window_trials(w) for side, w in sides.items()})
-        failures += tuple(splits.CheckFailure(0, f"the fold is not usable: no {side} windows")
-                          for side in ("train", "test") if len(sides[side]) == 0)
+        failures = _window_failures(fold, sessions, sides)
         if failures:
             rejected.append(RejectedFold(fold, tuple(failures)))
             continue

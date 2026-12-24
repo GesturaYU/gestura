@@ -1,20 +1,20 @@
-r"""Evaluation splits and leakage checks (GES-86).
+r"""Evaluation splits and leakage checks (GES-86, GES-100).
 
 Implements docs/evaluation-splits-v1.md. This module reads the session metadata that the
 splits need (Section 4): `session.json` and `trials.csv` of each session, never the receiver
 streams, so that a split can be built and checked before any window is made. From it, it
-builds the folds of the held-out participant comparison (Sections 2.2 and 3) as lists of
-whole session_ids, as gestura.processing takes them, and runs leakage checks 1, 2 and 5 of
-Section 5 on every fold before it may produce a result.
+builds the folds of the held-out day, held-out participant and held-out room comparisons
+(Sections 2 and 3) as lists of whole session_ids, as gestura.processing takes them, and runs
+the leakage checks of Section 5 on every fold before it may produce a result.
 
     python -m gestura.evaluation.splits <session folder | sessions folder | dataset root>
-    python -m gestura.evaluation.splits <path> --out "<private folder>\folds.json"
+    python -m gestura.evaluation.splits <path> --comparison day --out "<private folder>\folds.json"
 
-Prints the folds, their accepted trials per class and whether they passed the checks. --out
-writes the same as JSON (Section 6); it must be outside the repository, because the session
-ids and codes of real sessions stay in the private folder. Exit code 0: every fold passed;
-1: a fold was rejected or is not usable, or there is no fold; 2: no session under the path,
-or a session cannot be loaded.
+Prints the folds of each comparison (all three by default), their accepted trials per class and
+whether they passed the checks. --out writes the same as JSON (Section 6); it must be outside
+the repository, because the session ids and codes of real sessions stay in the private folder.
+Exit code 0: every fold passed; 1: a fold was rejected or is not usable, or there is no fold;
+2: no session under the path, or a session cannot be loaded.
 """
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 
@@ -37,7 +38,11 @@ TRIAL_FIELDS = ("session_id", "trial_id", "class_label", "failed")
 CONTINUOUS = "continuous_no_gesture"
 CUED = "cued_trials"
 DATASET = "dataset"
+FINAL_DEMO = "final_demo"
+HELD_OUT_DAY = "held_out_day"
 HELD_OUT_PARTICIPANT = "held_out_participant"
+HELD_OUT_ROOM = "held_out_room"
+COMPARISONS = (HELD_OUT_DAY, HELD_OUT_PARTICIPANT, HELD_OUT_ROOM)
 
 # Why a session is left out of a fold.
 EXCLUDED_REASONS = {
@@ -45,9 +50,14 @@ EXCLUDED_REASONS = {
     "continuous_no_gesture": "continuous recording: not part of the classification splits "
                              "(Section 1)",
     "held_out_recorder": "the held-out participant was the recorder in the room (Section 2.2)",
+    "one_recording_day": "the room has one recording day: not part of the held-out day "
+                         "comparison (Section 2.1)",
 }
 NOTE_NO_VALIDATION = "validation empty: one training participant"
+NOTE_NO_VALIDATION_ROOM = "validation empty: one training room"
+NOTE_NO_VALIDATION_DAY = "validation empty: no room has three recording days"
 NOTE_UNUSABLE = "unusable: no training sessions"
+SCHEMA_VERSION_RE = re.compile(r"(\d+)\.\d+\.\d+")
 
 
 @dataclass(frozen=True)
@@ -139,10 +149,13 @@ def load_session_infos(path):
 class Fold:
     """One fold of a comparison. Every id list holds whole sessions (Section 1).
 
-    `train_ids` and `validation_ids` together are the training side; after model selection
-    the validation sessions may count as training sessions (Section 3). `excluded` holds
-    (session_id, reason) for every session that is in none of the lists, with a key of
-    EXCLUDED_REASONS. A fold without training sessions is not usable (`usable` is false).
+    `comparison` is one of COMPARISONS. `held_out` and `validation_group` name the groups: a
+    participant code, a room_id, or for the held-out day comparison the "<room_id> <date>"
+    pairs, separated by "; ". `train_ids` and `validation_ids` together are the training side;
+    after model selection the validation sessions may count as training sessions (Section 3).
+    `excluded` holds (session_id, reason) for every session that is in none of the lists, with
+    a key of EXCLUDED_REASONS. A fold without training sessions is not usable (`usable` is
+    false).
     """
     comparison: str
     held_out: str
@@ -212,6 +225,104 @@ def held_out_participant_folds(sessions):
     return folds
 
 
+def room_key(room_id):
+    """Sort key for room ids: R2 before R10. Ids that are not R<n> sort after, by text."""
+    m = re.fullmatch(r"R(\d+)", room_id)
+    return (0, int(m.group(1)), "") if m else (1, 0, room_id)
+
+
+def _pairs(pairs):
+    """(room_id, date) pairs as "R1 2026-12-20; R2 2026-12-21", in room_key order."""
+    ordered = sorted(pairs, key=lambda p: (room_key(p[0]), p[1]))
+    return "; ".join(f"{room} {date}" for room, date in ordered)
+
+
+def held_out_day_folds(sessions):
+    """The held-out day fold (Section 2.1, GES-98 questions 1 and 3); empty if no room has two
+    recording days.
+
+    A room's days are the sorted recording_date values of its sessions. Test: the sessions on
+    each room's last day; the held-out unit is the pair (room_id, recording_date), so sessions
+    of other rooms on that date stay on the training side. Validation (Section 3): the sessions
+    on the day before the last day, in rooms with at least three days (with three days, the
+    second day). Training: the other days. A room with one recording day is left out of this
+    comparison. One fold, which holds the last day of every room.
+    """
+    sessions = list(sessions)
+    excluded = [(s.session_id, r) for s in sessions if (r := _ineligible_reason(s))]
+    eligible = [s for s in sessions if _ineligible_reason(s) is None]
+    days = {}
+    for s in eligible:
+        days.setdefault(s.room_id, set()).add(s.recording_date)
+    days = {room: sorted(dates) for room, dates in days.items()}
+    excluded += [(s.session_id, "one_recording_day") for s in eligible
+                 if len(days[s.room_id]) < 2]
+    rooms = [room for room in days if len(days[room]) >= 2]
+    if not rooms:
+        return []
+    test_pairs = {(room, days[room][-1]) for room in rooms}
+    validation_pairs = {(room, days[room][-2]) for room in rooms if len(days[room]) >= 3}
+
+    def side_of(s):
+        pair = (s.room_id, s.recording_date)
+        if pair in test_pairs:
+            return "test"
+        if pair in validation_pairs:
+            return "validation"
+        return "train"
+
+    used = [s for s in eligible if s.room_id in rooms]
+    ids = {side: tuple(s.session_id for s in used if side_of(s) == side) for side in SIDES}
+    notes = () if validation_pairs else (NOTE_NO_VALIDATION_DAY,)
+    return [Fold(
+        comparison=HELD_OUT_DAY,
+        held_out=_pairs(test_pairs),
+        train_ids=ids["train"],
+        validation_ids=ids["validation"],
+        validation_group=_pairs(validation_pairs) or None,
+        test_ids=ids["test"],
+        excluded=tuple(excluded),
+        notes=notes)]
+
+
+def held_out_room_folds(sessions):
+    """Leave-one-room-out folds (Section 2.3), one per dataset room, in room_key order.
+
+    Test: all sessions of the held-out room. Training side: the sessions of the other rooms.
+    Validation (Section 3): all sessions of the first training room after the held-out room in
+    cyclic order; empty when the training side has one room.
+    """
+    sessions = list(sessions)
+    ineligible = tuple((s.session_id, r) for s in sessions if (r := _ineligible_reason(s)))
+    eligible = [s for s in sessions if _ineligible_reason(s) is None]
+    rooms = sorted({s.room_id for s in eligible}, key=room_key)
+    folds = []
+    for i, room in enumerate(rooms):
+        side = [s for s in eligible if s.room_id != room]
+        side_rooms = {s.room_id for s in side}
+        notes = []
+        if len(side_rooms) > 1:
+            group = next(r for r in rooms[i + 1:] + rooms[:i] if r in side_rooms)
+        else:
+            group = None
+            notes.append(NOTE_UNUSABLE if not side else NOTE_NO_VALIDATION_ROOM)
+        folds.append(Fold(
+            comparison=HELD_OUT_ROOM,
+            held_out=room,
+            train_ids=tuple(s.session_id for s in side if s.room_id != group),
+            validation_ids=tuple(s.session_id for s in side if s.room_id == group),
+            validation_group=group,
+            test_ids=tuple(s.session_id for s in eligible if s.room_id == room),
+            excluded=ineligible,
+            notes=tuple(notes)))
+    return folds
+
+
+FOLD_BUILDERS = {HELD_OUT_DAY: held_out_day_folds,
+                 HELD_OUT_PARTICIPANT: held_out_participant_folds,
+                 HELD_OUT_ROOM: held_out_room_folds}
+
+
 # -- accepted trials (Sections 1 and 6) -----------------------------------------------------
 SIDES = ("train", "validation", "test")
 
@@ -279,23 +390,103 @@ def _check_1(fold, by_id):
     return failures
 
 
-def _check_2(fold, by_id):
-    """No training or validation session holds the held-out value (Section 5, check 2)."""
-    if fold.comparison != HELD_OUT_PARTICIPANT:
-        return [CheckFailure(2, f"check 2 is not implemented for {fold.comparison!r}")]
-    failures = []
+def _training_side(fold, by_id):
+    """(side, session_id, info) of every known training and validation session."""
     for side in ("train", "validation"):
         for sid in _side_ids(fold)[side]:
-            info = by_id.get(sid)
-            if info is None:
-                continue  # reported by check 1
-            if info.participant_code == fold.held_out:
+            if sid in by_id:  # an unknown id is reported by check 1
+                yield side, sid, by_id[sid]
+
+
+def _check_2_participant(fold, by_id):
+    failures = []
+    for side, sid, info in _training_side(fold, by_id):
+        if info.participant_code == fold.held_out:
+            failures.append(CheckFailure(
+                2, f"{side}: session {sid} is of the held-out participant {fold.held_out}"))
+        if _held_out_recorder(info, fold.held_out):
+            failures.append(CheckFailure(
+                2, f"{side}: in session {sid} the held-out participant {fold.held_out} "
+                   "was the recorder in the room"))
+    return failures
+
+
+def _check_2_day(fold, by_id):
+    """The held-out unit is the pair (room_id, recording_date) of a test session (GES-98,
+    questions 1 and 3): the same date in another room is not leakage."""
+    test_pairs = {(by_id[sid].room_id, by_id[sid].recording_date)
+                  for sid in fold.test_ids if sid in by_id}
+    return [CheckFailure(2, f"{side}: session {sid} is in room {info.room_id} on "
+                            f"{info.recording_date}, a test day of that room")
+            for side, sid, info in _training_side(fold, by_id)
+            if (info.room_id, info.recording_date) in test_pairs]
+
+
+def _check_2_room(fold, by_id):
+    held = {fold.held_out} | {by_id[sid].room_id for sid in fold.test_ids if sid in by_id}
+    return [CheckFailure(2, f"{side}: session {sid} is in the held-out room {info.room_id}")
+            for side, sid, info in _training_side(fold, by_id) if info.room_id in held]
+
+
+_CHECK_2 = {HELD_OUT_DAY: _check_2_day, HELD_OUT_PARTICIPANT: _check_2_participant,
+            HELD_OUT_ROOM: _check_2_room}
+
+
+def _check_2(fold, by_id):
+    """No training or validation session holds the held-out value (Section 5, check 2)."""
+    if fold.comparison not in _CHECK_2:
+        return [CheckFailure(2, f"unknown comparison {fold.comparison!r}")]
+    return _CHECK_2[fold.comparison](fold, by_id)
+
+
+def _check_3(fold, by_id):
+    """No final_demo session in training or validation."""
+    return [CheckFailure(3, f"{side}: session {sid} is a final_demo session")
+            for side, sid, info in _training_side(fold, by_id) if info.room_role == FINAL_DEMO]
+
+
+def _check_4(fold, by_id):
+    """No continuous_no_gesture session on any side of a classification split."""
+    return [CheckFailure(4, f"{side}: session {sid} is a continuous_no_gesture session")
+            for side, ids in _side_ids(fold).items() for sid in ids
+            if sid in by_id and by_id[sid].session_type == CONTINUOUS]
+
+
+def _check_6(fold, by_id):
+    """All sessions of the fold have the same major schema version.
+
+    Minor versions only add fields (1.1.0 recorder_code, 1.2.0 placement.layout), and every
+    field the splits use is read from each session, so a 1.1.0 and a 1.2.0 session can be in
+    one evaluation (protocol Section 5, check 6).
+    """
+    versions = sorted({by_id[sid].schema_version for ids in _side_ids(fold).values()
+                       for sid in ids if sid in by_id})
+    matches = {v: SCHEMA_VERSION_RE.fullmatch(v) for v in versions}
+    failures = [CheckFailure(6, f"schema_version {v!r} is not <major>.<minor>.<patch>")
+                for v, m in matches.items() if m is None]
+    if len({m.group(1) for m in matches.values() if m}) > 1:
+        failures.append(CheckFailure(
+            6, "the sessions have different major schema versions: " + ", ".join(versions)))
+    return failures
+
+
+def _check_7(fold, fitted):
+    """Everything fitted or chosen records its session_ids, all of them training or validation
+    sessions of the fold (Section 3)."""
+    failures = []
+    test = set(fold.test_ids)
+    training_side = set(fold.train_ids) | set(fold.validation_ids)
+    for name, ids in fitted.items():
+        ids = tuple(ids or ())
+        if not ids:
+            failures.append(CheckFailure(7, f"{name}: records no session_id"))
+        for sid in ids:
+            if sid in test:
+                failures.append(CheckFailure(7, f"{name}: computed from test session {sid}"))
+            elif sid not in training_side:
                 failures.append(CheckFailure(
-                    2, f"{side}: session {sid} is of the held-out participant {fold.held_out}"))
-            if _held_out_recorder(info, fold.held_out):
-                failures.append(CheckFailure(
-                    2, f"{side}: in session {sid} the held-out participant {fold.held_out} "
-                       "was the recorder in the room"))
+                    7, f"{name}: computed from session {sid}, which is not a training or "
+                       "validation session of the fold"))
     return failures
 
 
@@ -327,17 +518,24 @@ def _check_5(fold, trials, by_id):
     return failures
 
 
-def leakage_failures(fold, sessions, trials=None):
-    """Run leakage checks 1, 2 and 5 of Section 5 on one fold; empty when all pass.
+def leakage_failures(fold, sessions, trials=None, fitted=None):
+    """Run the leakage checks of Section 5 on one fold; empty when all pass.
 
     The checks do not trust the fold builder: they take any Fold and look every session up
     by session_id in `sessions`. `trials` maps each side to the (session_id, trial_id,
     class_label) trials that will be used; by default the accepted trials of the fold.
+    `fitted` maps everything that is fitted or chosen (a recognizer, normalization statistics,
+    a threshold) to the session_ids it was computed from; check 7 runs only when it is given,
+    because nothing is fitted when the folds are built.
     """
     by_id = {s.session_id: s for s in sessions}
     if trials is None:
         trials, _ = accepted_trials(fold, sessions)
-    return tuple(_check_1(fold, by_id) + _check_2(fold, by_id) + _check_5(fold, trials, by_id))
+    failures = (_check_1(fold, by_id) + _check_2(fold, by_id) + _check_3(fold, by_id)
+                + _check_4(fold, by_id) + _check_5(fold, trials, by_id) + _check_6(fold, by_id))
+    if fitted is not None:
+        failures += _check_7(fold, fitted)
+    return tuple(failures)
 
 
 def checked_folds(folds, sessions):
@@ -399,10 +597,34 @@ def _counts_line(counts):
     return ", ".join(f"{c} {n}" for c, n in counts.items())
 
 
+CLI_COMPARISONS = {"day": (HELD_OUT_DAY,), "participant": (HELD_OUT_PARTICIPANT,),
+                   "room": (HELD_OUT_ROOM,), "all": COMPARISONS}
+NO_FOLD = {HELD_OUT_DAY: "no room with cued trials on two recording days",
+           HELD_OUT_PARTICIPANT: "no dataset session with cued trials",
+           HELD_OUT_ROOM: "no dataset session with cued trials"}
+
+
+def _print_fold(r):
+    print(f"\nFold {r['held_out']}: {'PASSED' if r['passed'] else 'REJECTED'}")
+    group = r["validation_group"] or f"none ({'; '.join(r['notes'])})"
+    print(f"  validation: {group}")
+    print(f"  sessions: train {len(r['train_ids'])}, validation {len(r['validation_ids'])}, "
+          f"test {len(r['test_ids'])}")
+    for side in SIDES:
+        print(f"  accepted trials, {side}: {_counts_line(r['accepted_trials'][side])}")
+    for e in r["excluded"]:
+        print(f"  excluded: {e['session_id']} ({e['reason']}: "
+              f"{EXCLUDED_REASONS[e['reason']]})")
+    for f in r["failures"]:
+        print(f"  failure, check {f['check']}: {f['message']}")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("path", help="a session folder, a sessions folder or a dataset root")
+    p.add_argument("--comparison", choices=list(CLI_COMPARISONS), default="all",
+                   help="held-out day, participant or room, or all three (default)")
     p.add_argument("--out", help=".json file outside the repository")
     args = p.parse_args(argv)
     if args.out and _inside(args.out, REPO_ROOT):
@@ -417,30 +639,11 @@ def main(argv=None):
     except (ValueError, FileNotFoundError) as err:
         print(f"cannot load the sessions: {err}")
         return 2
-    folds = held_out_participant_folds(sessions)
-    passed, rejected = checked_folds(folds, sessions)
-    failures_of = {id(f): () for f in passed}
-    failures_of.update({id(f): failures for f, failures in rejected})
-    reports = [fold_report(f, sessions, failures_of[id(f)]) for f in folds]
     schema_versions = sorted({s.schema_version for s in sessions})
-
-    print(f"{len(sessions)} sessions, schema_version {', '.join(schema_versions)}; "
-          f"{len(folds)} held-out participant folds")
-    for r in reports:
-        print(f"\nFold {r['held_out']}: {'PASSED' if r['passed'] else 'REJECTED'}")
-        group = r["validation_group"] or f"none ({'; '.join(r['notes'])})"
-        print(f"  validation: {group}")
-        print(f"  sessions: train {len(r['train_ids'])}, validation {len(r['validation_ids'])}, "
-              f"test {len(r['test_ids'])}")
-        for side in SIDES:
-            print(f"  accepted trials, {side}: {_counts_line(r['accepted_trials'][side])}")
-        for e in r["excluded"]:
-            print(f"  excluded: {e['session_id']} ({e['reason']}: "
-                  f"{EXCLUDED_REASONS[e['reason']]})")
-        for f in r["failures"]:
-            print(f"  failure, check {f['check']}: {f['message']}")
-    if not folds:
-        print("no fold: no dataset session with cued trials")
+    print(f"{len(sessions)} sessions, schema_version {', '.join(schema_versions)}")
+    reports = []
+    for comparison in CLI_COMPARISONS[args.comparison]:
+        reports += _run_comparison(comparison, sessions)
 
     if args.out:
         with open(args.out, "w", encoding="utf-8", newline="\n") as f:
@@ -448,7 +651,23 @@ def main(argv=None):
                        "folds": reports}, f, indent=2)
             f.write("\n")
         print(f"\nsaved {args.out}")
-    return 0 if folds and not rejected else 1
+    return 0 if reports and all(r["passed"] for r in reports) else 1
+
+
+def _run_comparison(comparison, sessions):
+    """Build and check the folds of one comparison, print them and return their reports."""
+    folds = FOLD_BUILDERS[comparison](sessions)
+    passed, rejected = checked_folds(folds, sessions)
+    failures_of = {id(f): () for f in passed}
+    failures_of.update({id(f): failures for f, failures in rejected})
+    name = comparison.replace("_", " ").capitalize()
+    print(f"\n== {name}: {len(folds)} fold{'' if len(folds) == 1 else 's'}")
+    if not folds:
+        print(f"no fold: {NO_FOLD[comparison]}")
+    reports = [fold_report(f, sessions, failures_of[id(f)]) for f in folds]
+    for r in reports:
+        _print_fold(r)
+    return reports
 
 
 if __name__ == "__main__":
