@@ -57,7 +57,7 @@ Every pull request to `main` runs the tests with GitHub Actions ([`.github/workf
   ```
 
 - When the work is ready, push the branch and open a pull request into `main`.
-- After at least one approval, the author merges the pull request and deletes the branch.
+- After at least one approval, the author merges the pull request. Do not delete the merged branch on GitHub: the course uses the branches for evaluation.
 
 ## Branch names
 
