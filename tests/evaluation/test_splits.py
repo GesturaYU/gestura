@@ -10,9 +10,11 @@ import pytest
 
 from gestura.app.collection.session_files import (TrialRecord, new_session, session_dir,
                                                   to_rfc3339, write_session_json, write_trials_csv)
-from gestura.evaluation.splits import (NOTE_NO_VALIDATION, NOTE_UNUSABLE, CheckFailure, Fold,
+from gestura.evaluation.splits import (NOTE_NO_VALIDATION, NOTE_NO_VALIDATION_DAY,
+                                       NOTE_NO_VALIDATION_ROOM, NOTE_UNUSABLE, CheckFailure, Fold,
                                        SessionInfo, accepted_trials, checked_folds,
-                                       held_out_participant_folds, leakage_failures,
+                                       held_out_day_folds, held_out_participant_folds,
+                                       held_out_room_folds, leakage_failures,
                                        load_session_infos, main, window_trials)
 from gestura.evaluation import splits
 from gestura.processing import load_windows
@@ -436,6 +438,191 @@ def test_an_unusable_fold_is_rejected(tmp_path):
     assert fold is folds["P1"] and checks_of(failures) == {0}
 
 
+# -- held-out day and held-out room folds (Sections 2.1, 2.3 and 3; GES-100) ----------------
+@pytest.fixture
+def rooms(tmp_path):
+    """R1 on days 1, 3 and 5 (P1; on day 5 also P4 and a continuous recording), R2 on days 5
+    and 6 (P2), R6 on day 2 only (P3), and a final_demo session (R9).
+
+    R2's first day is R1's test date. Returns (infos, {name: session_id})."""
+    names = {}
+    for name, kwargs in [
+            ("r1d1", dict(participant_code="P1", room_id="R1", start=at(1))),
+            ("r6", dict(participant_code="P3", room_id="R6", start=at(2))),
+            ("r1d3", dict(participant_code="P1", room_id="R1", start=at(3))),
+            ("r1d5", dict(participant_code="P1", room_id="R1", start=at(5))),
+            ("r1d5_p4", dict(participant_code="P4", room_id="R1", start=at(5, 11))),
+            ("cont", dict(participant_code="P1", room_id="R1", start=at(5, 13),
+                          session_type="continuous_no_gesture")),
+            ("r2d5", dict(participant_code="P2", room_id="R2", start=at(5, 15))),
+            ("r2d6", dict(participant_code="P2", room_id="R2", start=at(6))),
+            ("demo", dict(participant_code="P2", room_id="R9", room_role="final_demo",
+                          start=at(7)))]:
+        folder = write_session(tmp_path, **kwargs)
+        names[name] = os.path.basename(folder).split("_", 1)[1]
+    return load_session_infos(str(tmp_path)), names
+
+
+def test_held_out_day_tests_each_rooms_last_day_and_validates_on_the_day_before(rooms):
+    infos, s = rooms
+    (fold,) = held_out_day_folds(infos)
+    assert fold.comparison == "held_out_day"
+    assert set(fold.test_ids) == {s["r1d5"], s["r1d5_p4"], s["r2d6"]}
+    assert set(fold.validation_ids) == {s["r1d3"]}
+    assert set(fold.train_ids) == {s["r1d1"], s["r2d5"]}  # R1's test date, but another room
+    assert fold.held_out == "R1 2026-12-05; R2 2026-12-06"
+    assert fold.validation_group == "R1 2026-12-03"
+    assert dict(fold.excluded) == {s["r6"]: "one_recording_day", s["demo"]: "final_demo",
+                                   s["cont"]: "continuous_no_gesture"}
+    assert fold.notes == ()
+    assert fold.usable
+
+
+def test_held_out_day_with_two_days_per_room_has_no_validation(tmp_path):
+    for room, day, hour in [("R1", 1, 9), ("R1", 2, 9), ("R2", 2, 11), ("R2", 3, 9)]:
+        write_session(tmp_path, room_id=room, start=at(day, hour))
+    infos = load_session_infos(str(tmp_path))
+    (fold,) = held_out_day_folds(infos)
+    assert fold.held_out == "R1 2026-12-02; R2 2026-12-03"
+    assert set(fold.train_ids) == ids_of(infos, recording_date="2026-12-01") | ids_of(
+        infos, room_id="R2", recording_date="2026-12-02")
+    assert fold.validation_ids == ()
+    assert fold.validation_group is None
+    assert fold.notes == (NOTE_NO_VALIDATION_DAY,)
+
+
+def test_held_out_day_keeps_the_sessions_of_one_room_and_day_together(tmp_path):
+    for code, day, hour in [("P1", 1, 9), ("P2", 1, 10), ("P1", 2, 9), ("P2", 2, 10)]:
+        write_session(tmp_path, participant_code=code, room_id="R1", start=at(day, hour))
+    infos = load_session_infos(str(tmp_path))
+    (fold,) = held_out_day_folds(infos)
+    assert set(fold.test_ids) == ids_of(infos, recording_date="2026-12-02")
+    assert set(fold.train_ids) == ids_of(infos, recording_date="2026-12-01")
+
+
+def test_held_out_day_without_a_room_on_two_days_has_no_fold(tmp_path):
+    write_session(tmp_path, participant_code="P1", room_id="R1", start=at(4))
+    write_session(tmp_path, participant_code="P2", room_id="R6", start=at(5))
+    assert held_out_day_folds(load_session_infos(str(tmp_path))) == []
+
+
+def test_held_out_room_gives_one_fold_per_room_with_the_cyclic_next_room_as_validation(tmp_path):
+    for room, day in [("R10", 1), ("R2", 2), ("R1", 3), ("R2", 4)]:
+        write_session(tmp_path, room_id=room, start=at(day))
+    write_session(tmp_path, room_id="R9", room_role="final_demo", start=at(5))
+    infos = load_session_infos(str(tmp_path))
+    folds = held_out_room_folds(infos)
+    assert [f.held_out for f in folds] == ["R1", "R2", "R10"]
+    assert [f.validation_group for f in folds] == ["R2", "R10", "R1"]
+    for f in folds:
+        assert f.comparison == "held_out_room"
+        assert set(f.test_ids) == ids_of(infos, room_id=f.held_out)
+        assert set(f.validation_ids) == ids_of(infos, room_id=f.validation_group)
+        assert dict(f.excluded) == {next(iter(ids_of(infos, room_id="R9"))): "final_demo"}
+        assert_whole_and_disjoint(f, ids_of(infos, room_role="dataset"))
+
+
+def test_held_out_room_with_two_rooms_has_no_validation_and_one_room_is_unusable(tmp_path):
+    write_session(tmp_path, room_id="R1", start=at(1))
+    write_session(tmp_path, room_id="R2", start=at(2))
+    infos = load_session_infos(str(tmp_path))
+    for f in held_out_room_folds(infos):
+        assert f.validation_ids == ()
+        assert f.notes == (NOTE_NO_VALIDATION_ROOM,)
+        assert f.usable
+    (alone,) = held_out_room_folds(infos[:1])
+    assert not alone.usable
+    assert alone.notes == (NOTE_UNUSABLE,)
+
+
+def test_day_and_room_folds_pass_all_checks(rooms):
+    infos, _ = rooms
+    folds = held_out_day_folds(infos) + held_out_room_folds(infos)
+    assert len(folds) == 4
+    for f in folds:
+        assert leakage_failures(f, infos) == ()
+    assert checked_folds(folds, infos) == (folds, [])
+
+
+def hand(comparison, held_out, train=(), validation=(), test=()):
+    return Fold(comparison, held_out, tuple(train), tuple(validation), None, tuple(test))
+
+
+@pytest.mark.parametrize("name, build, checks", [
+    ("held-out day: a session of a test room and day in train",
+     lambda s: hand("held_out_day", "R1 2026-12-05", train=[s["r1d1"], s["r1d5_p4"]],
+                    test=[s["r1d5"]]), {2}),
+    ("held-out day: a session of a test room and day in validation",
+     lambda s: hand("held_out_day", "R1 2026-12-05", train=[s["r1d1"]],
+                    validation=[s["r1d5_p4"]], test=[s["r1d5"]]), {2}),
+    ("held-out room: a session of the held-out room in validation",
+     lambda s: hand("held_out_room", "R2", train=[s["r6"]], validation=[s["r2d5"]],
+                    test=[s["r2d6"]]), {2}),
+    ("held-out room: a test session of another room",
+     lambda s: hand("held_out_room", "R2", train=[s["r1d1"]], test=[s["r2d6"], s["r1d3"]]), {2}),
+    ("final_demo session in train",
+     lambda s: hand("held_out_room", "R2", train=[s["r1d1"], s["demo"]], test=[s["r2d6"]]), {3}),
+    ("final_demo session in validation",
+     lambda s: hand("held_out_participant", "P2", train=[s["r1d1"]], validation=[s["demo"]],
+                    test=[s["r2d6"]]), {2, 3}),
+    ("continuous session in train",
+     lambda s: hand("held_out_room", "R2", train=[s["r6"], s["cont"]], test=[s["r2d6"]]), {4}),
+    ("continuous session in test",
+     lambda s: hand("held_out_participant", "P1", train=[s["r2d5"]], test=[s["r1d1"], s["cont"]]),
+     {4}),
+    ("unknown comparison",
+     lambda s: hand("held_out_week", "1", train=[s["r1d1"]], test=[s["r2d6"]]), {2}),
+])
+def test_a_leaking_day_or_room_fold_is_rejected_with_the_check_number(rooms, name, build, checks):
+    infos, s = rooms
+    fold = build(s)
+    failures = leakage_failures(fold, infos)
+    assert checks_of(failures) == checks, name
+    passed, rejected = checked_folds([fold], infos)
+    assert passed == []
+    assert rejected == [(fold, failures)]
+
+
+def set_schema_version(root, session_id, version):
+    """Change schema_version in session.json of one session and reload all sessions."""
+    for d in os.listdir(os.path.join(root, "sessions")):
+        if d.endswith(session_id):
+            path = os.path.join(root, "sessions", d, "session.json")
+            with open(path, encoding="utf-8") as f:
+                meta = json.load(f)
+            meta["schema_version"] = version
+            write_session_json(path, meta)
+    return load_session_infos(root)
+
+
+@pytest.mark.parametrize("version, checks", [
+    ("1.2.0", set()), ("1.1.0", set()),  # minor versions only add fields
+    ("2.0.0", {6}), ("1.2", {6}), ("v1.2.0", {6})])
+def test_check_6_compares_the_major_schema_version(tmp_path, version, checks):
+    write_session(tmp_path, room_id="R1", start=at(1))
+    write_session(tmp_path, room_id="R1", start=at(2))
+    first = load_session_infos(str(tmp_path))[0].session_id
+    infos = set_schema_version(str(tmp_path), first, version)
+    (fold,) = held_out_day_folds(infos)
+    assert checks_of(leakage_failures(fold, infos)) == checks
+
+
+def test_check_7_runs_on_what_was_fitted(rooms):
+    infos, s = rooms
+    (fold,) = held_out_day_folds(infos)
+    training_side = fold.train_ids + fold.validation_ids
+    assert leakage_failures(fold, infos) == ()  # nothing fitted yet: check 7 does not run
+    assert leakage_failures(fold, infos, fitted={"recognizer": fold.train_ids,
+                                                 "normalizer": training_side}) == ()
+    for fitted in ({"recognizer": fold.train_ids + (s["r2d6"],)},  # a test session
+                   {"normalizer": ()},                               # records nothing
+                   {"threshold": None},
+                   {"recognizer": (s["r6"],)}):                      # not in the fold
+        failures = leakage_failures(fold, infos, fitted=fitted)
+        assert checks_of(failures) == {7}, fitted
+        assert all(f.message.startswith(next(iter(fitted))) for f in failures)
+
+
 # -- command line ---------------------------------------------------------------------------
 def test_cli_two_participants_pass_and_write_the_json(tmp_path, capsys):
     data = tmp_path / "data"
@@ -445,7 +632,7 @@ def test_cli_two_participants_pass_and_write_the_json(tmp_path, capsys):
     infos = load_session_infos(str(data))
     p1, p2, demo = (i.session_id for i in infos)
     out = tmp_path / "folds.json"
-    assert main([str(data), "--out", str(out)]) == 0
+    assert main([str(data), "--comparison", "participant", "--out", str(out)]) == 0
     printed = capsys.readouterr().out
     assert "Fold P1: PASSED" in printed and "Fold P2: PASSED" in printed
     assert NOTE_NO_VALIDATION in printed and f"excluded: {demo} (final_demo" in printed
@@ -498,6 +685,31 @@ def test_cli_exits_2_when_a_session_cannot_be_loaded(tmp_path, capsys):
     printed = capsys.readouterr()
     assert path in printed.out and "'participant_code'" in printed.out
     assert "Traceback" not in printed.out + printed.err
+
+
+def test_cli_prints_and_writes_all_three_comparisons_by_default(rooms, tmp_path, capsys):
+    infos, s = rooms
+    out = tmp_path.parent / "folds-all.json"
+    assert main([str(tmp_path), "--out", str(out)]) == 0
+    printed = capsys.readouterr().out
+    assert "== Held out day: 1 fold" in printed
+    assert "== Held out participant: 4 folds" in printed
+    assert "== Held out room: 3 folds" in printed
+    assert "Fold R1 2026-12-05; R2 2026-12-06: PASSED" in printed
+    assert f"excluded: {s['r6']} (one_recording_day" in printed
+    folds = json.loads(out.read_text(encoding="utf-8"))["folds"]
+    assert [f["comparison"] for f in folds] == (["held_out_day"] + ["held_out_participant"] * 4
+                                                + ["held_out_room"] * 3)
+    assert all(f["passed"] for f in folds)
+
+
+def test_cli_one_comparison_without_a_fold_exits_1(tmp_path, capsys):
+    write_session(tmp_path, participant_code="P1", room_id="R1", start=at(4))
+    write_session(tmp_path, participant_code="P2", room_id="R6", start=at(5))
+    assert main([str(tmp_path), "--comparison", "day"]) == 1
+    assert "no fold: no room with cued trials on two recording days" in capsys.readouterr().out
+    assert main([str(tmp_path), "--comparison", "room"]) == 0
+    assert main([str(tmp_path)]) == 0  # the participant and room folds pass
 
 
 def test_cli_refuses_output_in_the_repository(tmp_path, capsys):

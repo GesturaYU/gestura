@@ -115,7 +115,7 @@ session_id,trial_id,class_label,cue_start_utc,cue_end_utc,cue_start_monotonic_ns
 
 Labels are matched to packets by `host_monotonic_ns`, which comes from the same host clock as the packet records; the UTC columns are for people and can jump when the computer synchronizes its clock. `session_id` matches `session.json`. Allowed labels are `push`, `slow_wave`, `fast_wave`, `no_gesture`; `failed` is `true` or `false`. Failed trials stay in the raw data and are excluded from training and evaluation. A continuous recording has no `trials.csv` and has `session_type: continuous_no_gesture`.
 
-**Evaluation groups (GES-74).** Held-out day: group by `recording_date`, so every session of a held-out date, in any room, is excluded from training. Held-out participant: group by `participant_code`; a session in which the held-out participant was in the room as the recorder (`recorder_code` and `recorder_in_room`) is also excluded from training. Held-out room: group by `room_id`. Sessions with `room_role: final_demo` are never in training. No window or trial of a held-out group may appear in training.
+**Evaluation groups (GES-74).** Held-out day: group by the pair (`room_id`, `recording_date`), so the sessions of a room on its held-out date are excluded from training; sessions of other rooms on that date are not (GES-98). Held-out participant: group by `participant_code`; a session in which the held-out participant was in the room as the recorder (`recorder_code` and `recorder_in_room`) is also excluded from training. Held-out room: group by `room_id`. Sessions with `room_role: final_demo` are never in training. No window or trial of a held-out group may appear in training.
 
 ## 4. Private data and consent
 

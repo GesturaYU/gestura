@@ -1,4 +1,4 @@
-# Evaluation splits and leakage checks (GES-86)
+# Evaluation splits and leakage checks (GES-86, GES-100)
 
 `splits.py` divides recorded sessions for evaluation as defined in
 [`docs/evaluation-splits-v1.md`](../../../docs/evaluation-splits-v1.md) and checks every fold
@@ -6,12 +6,17 @@ for leakage before it may produce a result. It reads only `session.json` and `tr
 each session, never the receiver streams, so a split can be built and checked before any window
 is made.
 
-GES-86 covers:
+It covers:
 
-- the **held-out participant** split (protocol Section 2.2), with validation sessions from the
-  training side (Section 3);
-- leakage **checks 1, 2 and 5** of Section 5 for every fold;
+- the **held-out day**, **held-out participant** and **held-out room** splits (protocol
+  Sections 2.1–2.3), with validation sessions from the training side (Section 3): the held-out
+  participant split in GES-86, the held-out day and held-out room splits in GES-100;
+- leakage **checks 1–7** of Section 5 for every fold (checks 1, 2 and 5 in GES-86; checks 3, 4,
+  6 and 7 and check 2 of the new splits in GES-100);
 - the accepted trials per class of each side (Section 6, NFR-04 counts).
+
+The held-out day rule follows the Sprint 6 decisions (GES-98, protocol Section 9): dates are
+compared only within a room.
 
 ## Use from code
 
@@ -19,6 +24,7 @@ GES-86 covers:
 from gestura.evaluation.splits import (accepted_trials, checked_folds,
                                        held_out_participant_folds, leakage_failures,
                                        load_session_infos, window_trials)
+# also held_out_day_folds and held_out_room_folds, or FOLD_BUILDERS[comparison]
 from gestura.processing import Normalizer, load_windows
 
 root = "<private folder>/Gestura CSI Recordings"
@@ -35,6 +41,9 @@ for fold in passed:
     if leakage_failures(fold, sessions, used):        # check 5 on the trials actually used
         continue                                      # no result for this fold
     norm = Normalizer.fit(windows, fold.train_ids)    # statistics from training only
+    fitted = {"normalizer": fold.train_ids}           # what was fitted, on which sessions
+    if leakage_failures(fold, sessions, used, fitted):  # check 7
+        continue
     train = norm.transform(sides["train"])
     test = norm.transform(sides["test"])
 ```
@@ -50,26 +59,56 @@ run on these before any training.
 
 | Field | Content |
 |---|---|
-| `comparison`, `held_out` | `held_out_participant` and the held-out participant code. |
+| `comparison` | `held_out_day`, `held_out_participant` or `held_out_room`. |
+| `held_out` | The held-out participant code or room ID; for held-out day, the test days as `<room_id> <date>` pairs, separated by `; `. |
 | `train_ids`, `validation_ids`, `test_ids` | Whole `session_id`s (a session is never divided, Section 1). `train_ids` and `validation_ids` together are the training side. |
-| `validation_group` | The validation participant, or `None` when the validation set is empty. |
-| `excluded` | `(session_id, reason)` for every session in none of the lists: `final_demo`, `continuous_no_gesture`, or `held_out_recorder` (the held-out participant was the recorder in the room, Section 2.2). The reasons are explained in `EXCLUDED_REASONS`. |
-| `notes` | `validation empty: one training participant` or `unusable: no training sessions`. |
+| `validation_group` | The validation participant, room or `<room_id> <date>` pairs, or `None` when the validation set is empty. |
+| `excluded` | `(session_id, reason)` for every session in none of the lists: `final_demo`, `continuous_no_gesture`, `held_out_recorder` (the held-out participant was the recorder in the room, Section 2.2) or `one_recording_day` (held-out day only, Section 2.1). The reasons are explained in `EXCLUDED_REASONS`. |
+| `notes` | Why the validation set is empty (`validation empty: one training participant`, `… one training room`, `… no room has three recording days`), or `unusable: no training sessions`. |
 | `usable` | False when the fold has no training sessions. |
 
 How the folds are built:
 
 | Rule | Value | Source |
 |---|---|---|
-| Sessions in the comparison | `room_role: dataset` and `session_type: cued_trials` | Sections 1 and 2 |
+| Sessions in every comparison | `room_role: dataset` and `session_type: cued_trials` | Sections 1 and 2 |
+
+Held-out participant (`held_out_participant_folds`):
+
+| Rule | Value | Source |
+|---|---|---|
 | Folds | One per participant code, sorted; test = all sessions of that participant | Section 2.2 |
 | Training side | The other participants' sessions, except those in which the held-out participant was the recorder in the room (`recorder_code` is the held-out code and `recorder_in_room` is true). A self-recorded session is never left out by this rule. | Section 2.2 |
 | Validation | All sessions of the first training participant after the held-out code, in cyclic order of the codes present (P3 held out: P4; P5 held out: P1). Empty when the training side has one participant. | Section 3 |
 
+Held-out day (`held_out_day_folds`):
+
+| Rule | Value | Source |
+|---|---|---|
+| Days | A room's days are the sorted `recording_date` values of its sessions. A room with one day is excluded (`one_recording_day`). | Sections 2.1, 9 |
+| Folds | One fold, or none if no room has two days; test = each room's last day | Section 2.1 |
+| Training side | Every other session of these rooms. The held-out unit is the pair (`room_id`, `recording_date`): a session of another room on a test date stays on the training side. | Sections 2.1, 9 |
+| Validation | Each room's day before its last day, in rooms with at least three days. Empty when no room has three days. | Section 3 |
+
+Held-out room (`held_out_room_folds`):
+
+| Rule | Value | Source |
+|---|---|---|
+| Folds | One per room ID, sorted by number (R2 before R10); test = all sessions of that room | Section 2.3 |
+| Training side | The other rooms' sessions | Section 2.3 |
+| Validation | All sessions of the first training room after the held-out room, in cyclic order (as for participants). Empty when the training side has one room. | Section 3 |
+
+In Sprint 6 no recognizer is selected: the validation sessions are added to training (protocol
+Section 9). The folds still list them separately, so that the FR-25 selection in Sprint 7 can use
+the same folds.
+
 ## Leakage checks
 
-`leakage_failures(fold, sessions, trials=None)` runs the checks on any `Fold`, also one built by
-hand: it does not trust the fold builder and looks every session up by `session_id`.
+`leakage_failures(fold, sessions, trials=None, fitted=None)` runs the checks on any `Fold`, also
+one built by hand: it does not trust the fold builder and looks every session up by
+`session_id`. `fitted` maps everything that is fitted or chosen (a recognizer, normalization
+statistics) to the `session_id`s it was computed from; check 7 runs only when it is given,
+because nothing is fitted when the folds are built.
 `checked_folds(folds, sessions)` gives `(passed, rejected)`; `rejected` holds each fold with its
 `CheckFailure`s. **Only passed folds may produce a result** (Section 5).
 
@@ -77,8 +116,12 @@ hand: it does not trust the fold builder and looks every session up by `session_
 |---|---|
 | 0 | The fold is not usable: no training sessions. Not a Section 5 check. |
 | 1 | A `session_id` is in more than one of train, validation and test (so a test session is in the final training set), or a `session_id` is not among the loaded sessions. |
-| 2 | A training or validation session is of the held-out participant, or the held-out participant was the recorder in its room. Other comparisons fail this check until their check 2 exists. |
+| 2 | A training or validation session holds the held-out value. Held-out participant: it is of the held-out participant, or the held-out participant was the recorder in its room. Held-out day: it has the (`room_id`, `recording_date`) pair of a test session; the same date in another room passes. Held-out room: it is in the held-out room or the room of a test session. An unknown `comparison` fails. |
+| 3 | A `final_demo` session is in train or validation. |
+| 4 | A `continuous_no_gesture` session is on any side. |
 | 5 | A trial that is used is failed in `trials.csv`, does not exist, has another `class_label` than `trials.csv`, or belongs to a session that is not on its side of the fold. The trials default to `accepted_trials(fold, sessions)`; before training, pass the trials of the windows (`window_trials`). |
+| 6 | A `schema_version` is not `<major>.<minor>.<patch>`, or the sessions of the fold have different major versions. 1.1.0 and 1.2.0 sessions pass together: minor versions only add fields, and every field the splits use is read from each session (protocol Section 5). |
+| 7 | Only with `fitted`: an entry records no `session_id`, or one of its sessions is a test session or not on the training side of the fold. |
 
 ## Sprint 5
 
@@ -96,11 +139,12 @@ From the repository root, with `src` on the Python path (`$env:PYTHONPATH="src"`
 
 ```
 python -m gestura.evaluation.splits "<private folder>\Gestura CSI Recordings"
-python -m gestura.evaluation.splits "<private folder>\Gestura CSI Recordings" --out "<private folder>\folds.json"
+python -m gestura.evaluation.splits "<private folder>\Gestura CSI Recordings" --comparison day --out "<private folder>\folds.json"
 ```
 
-The path can be a session folder, a `sessions` folder or a dataset root. Per fold it prints the
-held-out code, the validation group (or why there is none), the number of training, validation
+The path can be a session folder, a `sessions` folder or a dataset root. `--comparison` is
+`day`, `participant`, `room` or `all` (the default: the three comparisons in that order). For a
+comparison without a fold it prints why. Per fold it prints the held-out group, the validation group (or why there is none), the number of training, validation
 and test sessions, the accepted trials per class per side, the excluded sessions with their
 reason, and PASSED or REJECTED with the failures.
 
@@ -115,17 +159,13 @@ repository, because the session ids and codes of real sessions stay in the priva
 | Exit code | Meaning |
 |---|---|
 | 0 | Every fold passed. |
-| 1 | A fold was rejected or is not usable, or there is no fold. |
+| 1 | A fold was rejected or is not usable, or the comparisons asked for have no fold at all. |
 | 2 | No session under the path; a session cannot be loaded (for example a missing field in `session.json`, or a `cued_trials` session without `trials.csv`), with the error naming the file; or `--out` inside the repository. |
 
 ## Later work
 
-- The held-out day (Section 2.1) and held-out room (Section 2.3) splits.
-- Checks 3 (no `final_demo` session in training or validation), 4 (no `continuous_no_gesture`
-  session in a classification split), 6 (one `schema_version`) and 7 (everything fitted records
-  its `session_id`s). The split already leaves `final_demo` and `continuous_no_gesture` sessions
-  out, but checks 3 and 4 do not yet verify it.
 - The confidence intervals of Section 6.
+- Model selection on the validation sessions (FR-25, Sprint 7).
 
 ## Tests
 
@@ -135,8 +175,11 @@ python -m pytest tests/evaluation
 
 `tests/evaluation/test_splits.py` covers, on synthetic session metadata written with the
 collection tool's writers: reading the metadata and its errors; the folds for five participants,
-the Sprint 5 case and the recorder rule; leaking folds built by hand, each rejected with its
-check number; accepted trials and their counts; and the command line.
+the Sprint 5 case and the recorder rule; the held-out day and held-out room folds on sessions
+with several rooms and days (a room on one day, two or three days, the same date in two rooms,
+a continuous and a `final_demo` session); leaking folds built by hand, each rejected with its
+check number, among them one for each of checks 2 (per comparison), 3, 4, 6 and 7; accepted
+trials and their counts; and the command line.
 
 # Recognizer comparison (GES-90)
 
@@ -163,9 +206,10 @@ participant comparison (Section 2.2).
   Fixed Model Settings" (`gestura.models.fixed.make_recognizer`). The CNN runs with seeds 0–4;
   the threshold rule and Mantis run once (seed 0).
 - **Folds:** the held-out participant folds of `splits.py`. A fold gives a result only if it
-  passes leakage checks 1, 2 and 5 twice: on the accepted trials before any window is made, and
-  on the trials of the windows actually used (`window_trials`). Otherwise it is kept as rejected
-  with its failures. A fold with no training or no test windows is rejected as not usable
+  passes the leakage checks of Section 5 twice: on the accepted trials before any window is
+  made, and on the trials of the windows actually used (`window_trials`); the second time,
+  check 7 also verifies that the recognizers are fitted on the training sessions only. Otherwise
+  it is kept as rejected with its failures. A fold with no training or no test windows is rejected as not usable
   (check 0).
 - **Windows:** `gestura.processing.load_windows` with `WindowConfig` defaults and no
   `Normalizer`. Each recognizer is fitted on the training windows of the fold only and predicts
@@ -282,7 +326,8 @@ recognizers and stand-ins for `gestura.dataset.version` and `gestura.models.fixe
 
 - `test_metrics.py`: the metrics on small hand-computed examples.
 - `test_compare.py`: the runner: perfect and constant fakes, training only on training windows,
-  the CNN seeds, the NFR-03 difference, skipped windows, rejected folds, the FR-25 stop, the
+  the CNN seeds, the NFR-03 difference, skipped windows, rejected folds, check 7 on what the
+  recognizers are fitted on, the FR-25 stop, the
   Mantis weights check, and the dataset version (only its sessions are used; a `VersionError`
   or an unreadable session stops the run before any model is made).
 - `test_report.py`: the JSON and the summary, the per-session table and spread, the pooled
