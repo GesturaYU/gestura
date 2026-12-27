@@ -1,9 +1,12 @@
-"""GES-90: classification metrics, on small hand-computed examples (synthetic labels only)."""
+"""GES-90, GES-105: classification metrics, on small hand-computed examples (synthetic labels only)."""
 import numpy as np
 import pytest
 
-from gestura.evaluation.metrics import (check_labels, confusion, difference, per_class,
-                                        seed_summary, spread, summed_confusion)
+from gestura.evaluation.metrics import (N_RESAMPLES, ONE_SESSION, check_labels, confusion,
+                                        difference, per_class, per_class_from_confusion,
+                                        percentile_interval, pooled_difference, pooled_scores,
+                                        resampled_macro_f1, seed_summary, session_resamples,
+                                        spread, summed_confusion)
 
 PUSH, SLOW, FAST, NO = "push", "slow_wave", "fast_wave", "no_gesture"
 
@@ -130,3 +133,106 @@ def test_spread_with_two_sessions():
 def test_spread_of_no_sessions_raises():
     with pytest.raises(ValueError):
         spread({})
+
+
+# -- pooled test predictions of all folds (GES-105) -----------------------------------------
+# Two test sessions: the example of test_known_confusion_and_f1, cut in half.
+FIRST = confusion([PUSH, PUSH, SLOW, SLOW], [PUSH, SLOW, SLOW, SLOW])
+SECOND = confusion([FAST, FAST, NO, NO], [FAST, NO, NO, NO])
+ALL_NO = [confusion([PUSH, PUSH, SLOW, SLOW], [NO] * 4), confusion([FAST, FAST, NO, NO], [NO] * 4)]
+
+
+def random_sessions(n_seeds, n_sessions, seed=1):
+    """Random confusion matrices with 5 windows per class in every session."""
+    rng = np.random.default_rng(seed)
+    p = np.full((4, 4), 0.15) + 0.4 * np.eye(4)
+    return np.array([[[rng.multinomial(5, row) for row in p] for _ in range(n_sessions)]
+                     for _ in range(n_seeds)])
+
+
+def test_scores_from_a_confusion_matrix_equal_those_from_the_labels():
+    for y_true, y_pred in (([PUSH, PUSH, SLOW, SLOW, FAST, FAST, NO, NO],
+                            [PUSH, SLOW, SLOW, SLOW, FAST, NO, NO, NO]),
+                           ([PUSH, PUSH, SLOW, NO], [PUSH, SLOW, SLOW, NO])):  # no fast_wave
+        a, b = per_class_from_confusion(confusion(y_true, y_pred)), per_class(y_true, y_pred)
+        for field in ("precision", "recall", "f1", "macro_f1", "lowest_f1"):
+            assert getattr(a, field) == pytest.approx(getattr(b, field))
+        assert a.lowest_class == b.lowest_class
+
+
+def test_pooled_scores_by_hand():
+    result = pooled_scores([[FIRST, SECOND]])
+    # Pooled F1: push and fast_wave 2/3, slow_wave and no_gesture 0.8. Not the mean of the
+    # macro-F1 of the two sessions, which is 11/30.
+    assert result.macro_f1.mean == pytest.approx(11 / 15)
+    assert result.per_class.f1 == pytest.approx({PUSH: 2 / 3, SLOW: 0.8, FAST: 2 / 3, NO: 0.8})
+    assert result.per_class.precision == pytest.approx({PUSH: 1, SLOW: 2 / 3, FAST: 1, NO: 2 / 3})
+    assert result.per_class.lowest_f1 == pytest.approx(2 / 3)
+    assert result.confusion == ((1, 1, 0, 0), (0, 2, 0, 0), (0, 0, 1, 1), (0, 0, 0, 2))
+    assert result.n_sessions == 2
+    # A resample holds both sessions (11/15) or one of them twice (11/30, half of the time).
+    assert result.interval.available
+    assert (result.interval.low, result.interval.high) == pytest.approx((11 / 30, 11 / 15))
+
+
+def test_pooled_value_of_several_seeds_is_the_mean_of_the_pooled_seeds():
+    result = pooled_scores([[FIRST, SECOND], ALL_NO])
+    # Seed 1: 11/15. Seed 2: no_gesture precision 2/8, recall 1, F1 0.4; macro-F1 0.1.
+    assert [s.macro_f1 for s in result.seeds] == pytest.approx([11 / 15, 0.1])
+    assert result.macro_f1.mean == pytest.approx((11 / 15 + 0.1) / 2)
+    assert result.macro_f1.n == 2
+    assert result.per_class.f1 == pytest.approx({PUSH: 1 / 3, SLOW: 0.4, FAST: 1 / 3, NO: 0.6})
+    assert result.per_class.macro_f1 == pytest.approx(result.macro_f1.mean)
+    assert result.confusion == ((1, 1, 0, 2), (0, 2, 0, 2), (0, 0, 1, 3), (0, 0, 0, 4))
+    # In a resample too: the first session twice gives 11/30 and 0 (no true no_gesture).
+    assert resampled_macro_f1([[FIRST, SECOND], ALL_NO], np.array([[2, 0]])) == pytest.approx(
+        [11 / 60])
+
+
+def test_bootstrap_is_reproducible_and_its_interval_contains_the_pooled_value():
+    matrices = random_sessions(n_seeds=5, n_sessions=11)
+    first, again = pooled_scores(matrices), pooled_scores(matrices)
+    assert first == again
+    assert first.interval.low < first.macro_f1.mean < first.interval.high
+    resamples = session_resamples(11)
+    assert resamples.shape == (N_RESAMPLES, 11) == (2000, 11)
+    assert (resamples.sum(axis=1) == 11).all()  # complete sessions, as many as there are
+    assert np.array_equal(resamples, session_resamples(11))
+    assert not np.array_equal(resamples, session_resamples(11, seed=1))
+
+
+def test_one_test_session_has_no_interval():
+    result = pooled_scores([[FIRST]])
+    assert result.macro_f1.mean == pytest.approx(11 / 30)
+    assert not result.interval.available
+    assert (result.interval.low, result.interval.high) == (None, None)
+    assert result.interval.reason == ONE_SESSION and "one test session" in ONE_SESSION
+    paired = pooled_difference([[FIRST]], [[FIRST]])
+    assert paired.value == 0.0 and paired.interval == result.interval
+
+
+def test_paired_difference_uses_the_same_resamples_for_both():
+    model, reference = random_sessions(5, 11), random_sessions(1, 11, seed=2)
+    result = pooled_difference(model, reference)
+    assert result.value == pytest.approx(
+        pooled_scores(model).macro_f1.mean - pooled_scores(reference).macro_f1.mean)
+    resamples = session_resamples(11)
+    by_hand = resampled_macro_f1(model, resamples) - resampled_macro_f1(reference, resamples)
+    assert result.interval == percentile_interval(by_hand)
+    # Against itself every resample gives 0; separate resamples would give a wide interval.
+    same = pooled_difference(reference, reference)
+    assert (same.value, same.interval.low, same.interval.high) == (0.0, 0.0, 0.0)
+
+
+def test_paired_difference_by_hand():
+    result = pooled_difference([[FIRST, SECOND]], [ALL_NO])
+    assert result.value == pytest.approx(11 / 15 - 0.1)
+    # First session twice: 11/30 - 0. Second twice: 11/30 - (no_gesture F1 2/3) / 4 = 0.2.
+    assert (result.interval.low, result.interval.high) == pytest.approx((0.2, 11 / 15 - 0.1))
+
+
+def test_pooled_functions_refuse_other_shapes_and_other_test_sessions():
+    with pytest.raises(ValueError, match="shape"):
+        pooled_scores([FIRST])
+    with pytest.raises(ValueError, match="same test sessions"):
+        pooled_difference([[FIRST, SECOND]], [[SECOND, FIRST]])

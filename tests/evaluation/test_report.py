@@ -2,18 +2,21 @@
 recognizers and stand-ins for gestura.dataset.version and gestura.models.fixed (no torch)."""
 import json
 import os
+import re
+from dataclasses import replace
 from importlib import metadata
 
 import pytest
 
 from compare_fakes import (Fake, add_session, constant_answer, install_fixed, install_version,
                            lookup, perfect_answer, session_json_path, version_sha256)
-from gestura.evaluation import report, splits
+from gestura.evaluation import metrics, report, splits
 from gestura.evaluation.compare import (NOTE_NO_REFERENCE, VALIDATION_ADDED, compare, compare_all,
                                         main)
-from gestura.evaluation.report import (FIXED_NOTES, POOLED_LABEL, SETTINGS_PAGE, library_versions,
-                                       pooled_confusion, report_dict, session_table,
-                                       summary_markdown)
+from gestura.evaluation.report import (FIXED_NOTES, LOWEST_F1_TARGETS, MACRO_F1_TARGETS,
+                                       POOLED_LABEL, SETTINGS_PAGE, derived_notes,
+                                       library_versions, report_dict, session_table,
+                                       summary_markdown, target_rows)
 from gestura.processing import load_windows
 from gestura.processing.__main__ import REPO_ROOT
 
@@ -71,6 +74,8 @@ def test_report_dict_holds_the_versions_and_the_fold_scores(two, result, commit)
         schema_version = json.load(f)["schema_version"]
     data = report_dict([result])
     json.dumps(data)  # JSON-ready
+    assert data["issue"] == "GES-105"
+    assert data["session_numbers"] == {ids["P1"]: 1, ids["P2"]: 2}
     assert data["dataset_version"] == "csi-test"
     assert data["content_sha256"] == version_sha256("csi-test")
     assert data["code_commit"] == "abc123-dirty"
@@ -129,29 +134,144 @@ def test_session_table_and_spread(two, result):
          "highest_session": ids["P1"], "spread": 0.0})
 
 
-def test_pooled_confusion_is_labelled_as_an_overview(result):
-    pooled = pooled_confusion(result)
-    assert pooled["label"] == POOLED_LABEL
-    assert "not the official result" in POOLED_LABEL and "later work" in POOLED_LABEL
-    # threshold: diagonal on P1's session, a no_gesture column on P2's.
-    assert pooled["models"]["threshold"] == [[2, 0, 0, 2], [0, 2, 0, 2], [0, 0, 2, 2],
-                                             [0, 0, 0, 4]]
-    # cnn: the summed matrix of both folds, all five seeds.
-    assert pooled["models"]["cnn"] == [[12, 0, 0, 8], [0, 12, 0, 8], [0, 0, 12, 8],
-                                       [0, 0, 0, 20]]
+def test_pooled_scores_in_the_dict(result, commit):
+    data = report_dict([result])
+    assert data["bootstrap"] == {"resamples": 2000, "seed": 0, "confidence": 0.95,
+                                 "unit": "complete test session", "interval": "percentile"}
+    pooled = data["comparisons"]["held_out_participant"]["pooled"]
+    threshold, cnn = pooled["threshold"], pooled["cnn"]
+    # threshold: diagonal on P1's session, a no_gesture column on P2's. F1 of a gesture 2/3, of
+    # no_gesture 2 * 4 / (4 + 10) = 4/7.
+    assert threshold["confusion"] == [[2, 0, 0, 2], [0, 2, 0, 2], [0, 0, 2, 2], [0, 0, 0, 4]]
+    value = (2 + 4 / 7) / 4
+    assert threshold["macro_f1"]["mean"] == pytest.approx(value)
+    assert threshold["lowest_f1"] == pytest.approx(4 / 7)
+    assert threshold["lowest_class"] == "no_gesture"
+    assert threshold["difference"] is None
+    # Resamples: P1's session twice 1.0, P2's twice 0.1.
+    assert threshold["ci95"] == {"low": pytest.approx(0.1), "high": pytest.approx(1.0),
+                                 "not_available": None}
+    # cnn: even seeds right everywhere, odd seeds 0.1; the matrix adds up folds and seeds.
+    assert cnn["confusion"] == [[12, 0, 0, 8], [0, 12, 0, 8], [0, 0, 12, 8], [0, 0, 0, 20]]
+    assert [s["macro_f1"] for s in cnn["seeds"]] == pytest.approx([1.0, 0.1, 1.0, 0.1, 1.0])
+    assert cnn["macro_f1"]["mean"] == pytest.approx(0.64)
+    assert cnn["difference"]["value"] == pytest.approx(0.64 - value)
+    # Paired: 0.64 - 1.0 with P1's session twice, 0.64 - 0.1 with P2's.
+    assert cnn["difference"]["ci95"]["low"] == pytest.approx(-0.36)
+    assert cnn["difference"]["ci95"]["high"] == pytest.approx(0.54)
+    assert cnn["folds"] == 2 and cnn["test_sessions"] == 2
 
 
+def test_one_test_session_is_reported_without_an_interval(recorded, commit):
+    result = compare(recorded, "csi-test", make=lambda model, rate_hz, seed: Fake(constant_answer),
+                     models=("threshold", "cnn"))
+    data = report_dict([result])
+    pooled = data["comparisons"]["held_out_participant"]["pooled"]
+    for ci in (pooled["threshold"]["ci95"], pooled["cnn"]["difference"]["ci95"]):
+        assert ci == {"low": None, "high": None, "not_available": metrics.ONE_SESSION}
+    summary = summary_markdown(data)
+    assert "| cnn | 0.062 [not available] |" in summary
+    assert "| +0.000 [not available] | 1 | 1 |" in summary
+    assert f"Confidence interval not available: {metrics.ONE_SESSION}." in summary
+
+
+# -- targets ----------------------------------------------------------------------------------
+def test_the_targets_are_those_of_the_protocol():
+    with open(os.path.join(REPO_ROOT, "docs", "evaluation-splits-v1.md"), encoding="utf-8") as f:
+        text = f.read()
+    macro, lowest = {}, {}
+    for name in splits.COMPARISONS:
+        title = name.replace("_", " ").replace("held out", "Held-out")
+        (section,) = re.findall(rf"^### 2\.\d {title}\n(.*?)^### ", text, re.M | re.S)
+        (line,) = re.findall(r"^- \*\*Target:\*\* (.*)$", section, re.M)
+        macro[name] = float(re.search(r"macro-F1 \u2265 ([\d.]+\d)", line).group(1))
+        if m := re.search(r"lowest per-class F1 \u2265 ([\d.]+\d)", line):
+            lowest[name] = float(m.group(1))
+    assert macro == MACRO_F1_TARGETS and lowest == LOWEST_F1_TARGETS
+
+
+def with_pooled(result, comparison, macro_f1, interval, lowest_f1=0.5, diff=0.1,
+                diff_interval=metrics.Interval(0.05, 0.15)):
+    """`result` as a `comparison` in which the cnn has these pooled values."""
+    cnn = result.pooled["cnn"]
+    scores = replace(cnn.scores, macro_f1=metrics.SeedSummary(macro_f1, None, 1),
+                     interval=interval,
+                     per_class=replace(cnn.scores.per_class, lowest_f1=lowest_f1))
+    cnn = replace(cnn, scores=scores,
+                  difference=metrics.PooledDifference(diff, diff_interval))
+    return replace(result, comparison=comparison, pooled={**result.pooled, "cnn": cnn})
+
+
+def statuses(comparison):
+    return {r["requirement"]: r["status"] for r in target_rows(comparison) if r["model"] == "cnn"}
+
+
+def test_target_status_needs_the_value_and_the_interval(result):
+    Interval, day = metrics.Interval, "held_out_day"
+    good = with_pooled(result, day, 0.8, Interval(0.71, 0.9))
+    assert statuses(good) == {"NFR-01": "reached", "NFR-02": "reached", "NFR-03": "reached"}
+    # The value is there, the interval is not: never "reached".
+    wide = with_pooled(result, day, 0.8, Interval(0.69, 0.9), diff_interval=Interval(-0.01, 0.2))
+    assert statuses(wide)["NFR-01"] == statuses(wide)["NFR-03"] == "not measured"
+    none = Interval(None, None, metrics.ONE_SESSION)
+    one = with_pooled(result, day, 0.8, none, diff_interval=none)
+    assert statuses(one)["NFR-01"] == statuses(one)["NFR-03"] == "not measured"
+    assert any(metrics.ONE_SESSION in r["reason"] for r in target_rows(one))
+    # Below, also when the interval reaches the target; no difference is not a positive one.
+    low = with_pooled(result, day, 0.69, Interval(0.5, 0.9), lowest_f1=0.39, diff=0.0,
+                      diff_interval=Interval(-0.1, 0.1))
+    assert set(statuses(low).values()) == {"below target"}
+    # NFR-02 has a target for held-out day only; the macro-F1 target depends on the comparison.
+    room = with_pooled(result, "held_out_room", 0.55, Interval(0.51, 0.6))
+    assert statuses(room) == {"NFR-01": "reached", "NFR-03": "reached"}
+    participant = with_pooled(result, "held_out_participant", 0.55, Interval(0.51, 0.6))
+    assert statuses(participant)["NFR-01"] == "below target"
+
+
+def test_targets_are_not_measured_without_all_folds_or_without_the_reference(two, result,
+                                                                             recorded):
+    good = with_pooled(result, "held_out_day", 0.8, metrics.Interval(0.71, 0.9))
+    assert set(statuses(replace(good, folds=(), pooled={})).values()) == {"not measured"}
+    partial = compare(recorded, "csi-test", models=("threshold",),
+                      make=lambda model, rate_hz, seed: Fake(constant_answer))
+    assert set(statuses(replace(good, rejected=partial.rejected)).values()) == {"not measured"}
+    root, _, answers = two
+    alone = compare(root, "csi-test", make=fake_make(answers), models=("cnn",))
+    assert statuses(alone)["NFR-03"] == "not measured"
+
+
+# -- notes ------------------------------------------------------------------------------------
 def test_fixed_notes_are_always_written(result, commit):
     joined = " ".join(FIXED_NOTES)
-    for text in ("FR-25", "Sprint 7", "added to its training sessions", "GES-98",
-                 "recorded deviation from Section 3", "fixed in advance", SETTINGS_PAGE,
-                 "not claimed as met", "includes the room difference", "FR-32"):
+    for text in ("FR-25", "Sprint 7", "GES-98", "fixed in advance", SETTINGS_PAGE,
+                 "does not accept NFR-01, NFR-02 or NFR-03"):
         assert text in joined
-    assert FIXED_NOTES[-1].startswith("Later work: ")
     data = report_dict([result])
     assert data["notes"] == list(FIXED_NOTES)
     summary = summary_markdown(data)
     assert all(note in summary for note in FIXED_NOTES)
+
+
+def test_derived_notes_come_from_the_sessions(two, result, recorded):
+    # P1 and P2 in one room, one session each: no validation, every test room also in training.
+    assert derived_notes(result) == [
+        "Validation: 0 of 2 folds had validation sessions.",
+        "Rooms: 1 room, 2 folds; test sessions per fold: 1, 1.",
+        "Participants and rooms: 2 distinct (participant, room) pairs from 2 participants and 1 "
+        "room.",
+        "Overlap: 2 of 2 test sessions (100 %) are in a room that is also on the training side "
+        "of their fold. The result of the others includes the room difference as well as the "
+        "participant difference."]
+    facts = replace(result.facts, folds_with_validation=2, shared=1)
+    notes = derived_notes(replace(result, comparison="held_out_room", facts=facts))
+    assert notes[0] == ("Validation: 2 of 2 folds had validation sessions; they were added to "
+                        "training (GES-98, recorded deviation from Section 3).")
+    assert notes[3].startswith("Overlap: 1 of 2 test sessions (50 %) are of a participant who is")
+    assert len(derived_notes(replace(result, comparison="held_out_day"))) == 3
+    partial = compare(recorded, "csi-test", models=("threshold",),
+                      make=lambda model, rate_hz, seed: Fake(constant_answer))
+    assert derived_notes(partial)[-1] == (
+        "1 of 2 folds gave no result and are not in the pooled predictions.")
 
 
 def test_comparison_notes_follow_the_fixed_notes(two, commit):
@@ -159,7 +279,7 @@ def test_comparison_notes_follow_the_fixed_notes(two, commit):
     data = report_dict([compare(root, "csi-test", make=fake_make(answers), models=("cnn",))])
     part = data["comparisons"]["held_out_participant"]
     assert data["notes"] == list(FIXED_NOTES)
-    assert part["notes"] == [NOTE_NO_REFERENCE]
+    assert part["notes"][:-1] and part["notes"][-1] == NOTE_NO_REFERENCE
     assert f"- {NOTE_NO_REFERENCE}" in summary_markdown(data)
     assert all(f["differences"] == {} for f in part["folds"])
 
@@ -204,23 +324,30 @@ def test_summary_has_the_same_tables(two, result, commit):
     _, ids, _ = two
     summary = summary_markdown(report_dict([result]))
     summary.encode("ascii")  # pastes and prints anywhere
-    for text in ("# Recognizer comparison (GES-90)", "## Held-out participant",
+    for text in ("# Recognizer comparison (GES-105)", "## Held-out participant",
                  "- Validation sessions: none",
                  "- Dataset version: csi-test",
                  f"- Content SHA-256: {version_sha256('csi-test')}",
                  "- Code commit: abc123-dirty",
                  "- Models and seeds: threshold 0; cnn 0, 1, 2, 3, 4",
-                 "### Fold: P1 held out", "### Fold: P2 held out",
-                 f"- Test sessions: {ids['P1']}",
+                 "### Fold 1", "### Fold 2",
+                 "- Training sessions: 2", "- Test sessions: 1",
+                 "### Pooled result of all folds",
+                 "| threshold | 0.643 [0.100, 1.000] | 0.571 (no_gesture) | - | 2 | 2 |",
+                 "| cnn | 0.640 [0.640, 0.640] | 0.600 (push) | -0.003 [-0.360, +0.540] | 2 | 2 |",
+                 "Pooled macro-F1 of cnn per seed: seed 0 1.000, seed 1 0.100, ",
+                 "| NFR-01 | threshold | macro-F1 | >= 0.60 | 0.643 | not measured |",
+                 "| NFR-01 | cnn | macro-F1 | >= 0.60 | 0.640 | reached |",
+                 "| NFR-03 | cnn | difference from threshold | > 0 | -0.003 | below target |",
                  "- Test windows left out: none",
                  "| threshold | 1 | 1.000 | - | 1.000 (push) | - |",
                  "| cnn | 5 | 0.640 | 0.493 | 0.000 (push) | -0.360 |",
                  "| cnn | 5 | 0.640 | 0.493 | 0.000 (push) | +0.540 |",
                  "Confusion matrix, cnn (all seeds added up):",
                  "| no_gesture | 0 | 0 | 0 | 10 |",
-                 f"| {ids['P2']} | P2 | 0.100 | - |",
-                 f"Lowest 0.100 ({ids['P2']}), highest 1.000 ({ids['P1']}), spread 0.900.",
-                 "### Pooled confusion matrices (overview)", POOLED_LABEL,
+                 "| 2 | 2 | 0.100 | - |",
+                 "Lowest 0.100 (session 2), highest 1.000 (session 1), spread 0.900.",
+                 "### Pooled confusion matrices", POOLED_LABEL,
                  "| no_gesture | 0 | 0 | 0 | 20 |",
                  "### Rejected folds", "None."):
         assert text in summary, text
@@ -247,7 +374,7 @@ def test_rejected_folds_and_skipped_windows_in_the_report(recorded, commit):
                                      "message": "the fold is not usable: no training sessions"}]
     assert rejected["excluded"][0]["reason"] == "held_out_recorder"
     summary = summary_markdown(data)
-    assert "- P2 held out: no result" in summary
+    assert "- Rejected fold 1: no result" in summary
     assert "  - check 0: the fold is not usable: no training sessions" in summary
     assert "- Test windows left out: missing_ids 1" in summary
 
@@ -263,7 +390,7 @@ def test_command_line_prints_the_summary_and_writes_the_json(two, tmp_path, monk
                  "--out", str(out)]) == 0
     assert made == [("threshold", 0, None), ("mantis", 0, "weights-folder")] * 2
     printed = capsys.readouterr().out
-    assert printed.startswith("# Recognizer comparison (GES-90)")
+    assert printed.startswith("# Recognizer comparison (GES-105)")
     assert f"saved {out}" in printed
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["dataset_version"] == "synthetic-v1"
@@ -278,7 +405,7 @@ def test_command_line_exit_1_when_a_fold_is_rejected(recorded, monkeypatch, caps
     install_fixed(monkeypatch)
     assert main([recorded, "--dataset-version", "v", "--comparison", "participant",
                  "--models", "threshold"]) == 1
-    assert "- P2 held out: no result" in capsys.readouterr().out
+    assert "- Rejected fold 1: no result" in capsys.readouterr().out
 
 
 @pytest.fixture(scope="module")
@@ -314,8 +441,13 @@ def test_command_line_runs_the_three_comparisons_by_default_and_keeps_them_apart
         assert all(f["validation_use"] == VALIDATION_ADDED for f in part["folds"])
     (day,) = data["comparisons"]["held_out_day"]["folds"]
     assert sorted(day["validation_ids"]) == sorted(ids[p, 1] for p in ("P1", "P2", "P3"))
-    assert (f"- Validation sessions: {', '.join(day['validation_ids'])}; {VALIDATION_ADDED}"
-            in printed)
+    numbers = sorted(data["session_numbers"][sid] for sid in day["validation_ids"])
+    assert numbers == [4, 5, 6]  # by start time: the second day of the three
+    assert f"- Validation sessions: 4, 5, 6; {VALIDATION_ADDED}" in printed
+    # The summary can be committed: no session id, participant or room code, or date.
+    body = printed.replace(f"saved {out}", "")
+    assert not any(sid in body for sid in ids.values())
+    assert not re.search(r"\b[PR]\d+\b|\b2026-\d\d-\d\d\b", body)
 
 
 @pytest.mark.parametrize("option, title", [("participant", "## Held-out participant"),

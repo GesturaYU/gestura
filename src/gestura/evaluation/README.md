@@ -236,12 +236,39 @@ Sprint 5 ones.
 | Confusion matrix | 4×4 counts; rows are the true class, columns the predicted class. |
 | Precision, recall, F1 | Per class, from the confusion matrix, with `zero_division=0`. |
 | Macro-F1 | The unweighted mean of the per-class F1 over all four classes (NFR-01). A class with no true and no predicted window counts as 0. |
-| Lowest per-class F1 | Reported with its class (NFR-02); not claimed as met. |
+| Lowest per-class F1 | Reported with its class (NFR-02). In the pooled result of a recognizer with several seeds: the lowest of the seed-mean F1 values of the classes. |
 | Seeds | For the CNN, the mean and the sample standard deviation (ddof=1) of the macro-F1 over the seeds, and the confusion matrices of all seeds added up. |
-| Difference (NFR-03) | Macro-F1 of a recognizer minus that of the threshold reference, per fold, on the same test windows; the seed mean for the CNN. Left out with a note when the threshold is not run. |
+| Difference (NFR-03) | Macro-F1 of a recognizer minus that of the threshold reference, pooled and per fold, on the same test windows; the seed mean for the CNN. Left out with a note when the threshold is not run. |
 
-The result is **per fold**. The value from the pooled test predictions of all folds (GES-98,
-question 5) is later work.
+## Pooled result, confidence intervals and targets
+
+The reported value of a comparison comes from the **pooled test predictions of all folds**
+(GES-98, question 5; protocol Section 6). Each test session is in exactly one fold, so it counts
+once.
+
+| Value | How |
+|---|---|
+| Pooled scores | Confusion matrix, per-class precision, recall and F1, macro-F1 and lowest per-class F1 of all test predictions of the comparison. For the CNN, the mean over the seeds of the pooled values; the pooled macro-F1 of each seed is reported too. |
+| 95 % CI of the macro-F1 | 2000 resamples of complete test sessions with replacement from the pooled set, percentile interval, random seed 0, so a run can be repeated. In each resample the CNN value is the mean over its seeds. |
+| Difference from the threshold (NFR-03) | The pooled macro-F1 of the recognizer minus that of the threshold reference. Its 95 % CI is paired: every resample takes the same sessions for both. |
+| One test session | The interval is `not available`, with the reason. |
+
+With few test sessions the interval is approximate and can be too narrow. A rejected fold is not in
+the pooled predictions; the notes say so.
+
+The **targets** block of each comparison puts the pooled values next to the provisional targets of
+protocol Section 2: macro-F1 ≥ 0.60 (held-out participant), ≥ 0.70 (held-out day) and ≥ 0.50
+(held-out room) for NFR-01, lowest per-class F1 ≥ 0.40 for NFR-02 (given for held-out day only),
+and a difference above 0 for NFR-03.
+
+| Status | Meaning |
+|---|---|
+| `reached` | The pooled value and its whole 95 % CI are on the right side of the target. For NFR-02, for which no interval is defined, the value alone. |
+| `below target` | The pooled value does not reach the target. |
+| `not measured` | The result does not support a statement: the value reaches the target but its interval does not or is not available, a fold gave no result, or there is no value. The reason is given. |
+
+No recognizer is selected in Sprint 6, so a status describes one recognizer and does not accept a
+requirement.
 
 Each fold also reports the windows of its test sessions that `gestura.processing` left out, per
 reason (`failed_trial`, `short_cue`, `missing_ids`, `warm_up`, `sender_restart`, `no_packets`),
@@ -251,16 +278,12 @@ and the test windows used per class.
 
 For each comparison and model, the macro-F1 of every test session over all folds (the seed mean for the CNN,
 with its SD), and the lowest, the highest and the spread (highest minus lowest) with the session
-ids of the lowest and highest. On a tie, the session id that sorts first is named. Where a
-participant was recorded in one room only, or a room with one participant only, the result also
-includes the difference between rooms or participants; the report says so.
+ids of the lowest and highest. On a tie, the session id that sorts first is named.
 
 ## Pooled confusion matrix
 
-For each comparison and model, the confusion matrices of all folds (and all seeds) added up. It
-is an **overview only, not the official result**: the macro-F1 from the pooled test predictions
-(GES-98, question 5) is later work. For the CNN the counts are windows
-× seeds.
+For each comparison and model, the confusion matrix of the pooled test predictions. For the CNN the
+matrices of all seeds are added up, so the counts are windows × seeds.
 
 ## Command line
 
@@ -281,25 +304,32 @@ python -m gestura.evaluation.compare "<private folder>\Gestura CSI Recordings" -
 
 The CNN and Mantis need `requirements-models.txt` (torch).
 
-It prints a Markdown summary for pasting into a Confluence page: the versions (among them the
+It prints a Markdown summary for the repository or a Confluence page: the versions (among them the
 dataset version and its content SHA-256), the notes and the metric definition, then one section
-per comparison: per fold the sessions, the validation sessions and how they were used, the
-macro-F1 of each model (seed mean and SD), the lowest per-class F1, the difference from the
-threshold, the per-class F1 (seed mean) and the confusion matrices, then the per-session table
-with the spread, the pooled matrices and the rejected folds. A comparison without a fold says why.
+per comparison: its notes, the pooled result, the targets and the pooled confusion matrices; per
+fold the sessions, the validation sessions and how they were used, the macro-F1 of each model
+(seed mean and SD), the lowest per-class F1, the difference from the threshold, the per-class F1
+(seed mean) and the confusion matrices; then the per-session table with the spread and the
+rejected folds. A comparison without a fold says why.
+
+The summary has **no session ids, dates or participant and room codes**, like the summary of a
+dataset version: sessions are numbered by start time, with the same numbers as in
+`docs/dataset-versions/<name>.md`, and folds in the order of the JSON. The JSON holds the ids and
+codes (`session_numbers` maps them to the numbers) and the full messages of rejected folds.
 
 The JSON holds `dataset_version` and its `content_sha256`, `code_commit` (as in `splits.py`,
 with `-dirty` for uncommitted changes), the settings page, the `schema_version` values of the
 sessions, the models and seeds, the installed versions of numpy and scikit-learn (and of torch
-and mantis-tsfm when installed), the Python version and platform, the metric definition and the
-notes. `comparisons` holds one key per comparison that was run (`held_out_participant`,
-`held_out_day`, `held_out_room`), each with, per fold: the comparison name, the held-out group,
+and mantis-tsfm when installed), the Python version and platform, the metric definition, the
+bootstrap settings and the notes. `comparisons` holds one key per comparison that was run (`held_out_participant`,
+`held_out_day`, `held_out_room`), each with `pooled` (per model the pooled scores, `ci95`, the
+paired `difference` with its `ci95`, the scores of every seed and the confusion matrix), `targets`
+(value, target, status and reason) and, per fold: the comparison name, the held-out group,
 the training, validation and test session ids, `validation_use`, per model the macro-F1 (mean,
 SD, number of seeds), precision, recall, F1, lowest per-class F1 and confusion matrix of every
 seed, the summed confusion matrix and the macro-F1 per test session; the NFR-03 differences,
 the skipped windows per reason and the test windows per class. Each comparison
-also holds its rejected folds with their failures, its per-session table, its pooled matrices
-with their label, and its own notes.
+also holds its rejected folds with their failures, its per-session table and its own notes.
 
 | Exit code | Meaning |
 |---|---|
@@ -309,23 +339,24 @@ with their label, and its own notes.
 
 ## Notes written with every result
 
-- No recognizer is selected in Sprint 6: the validation sessions of a fold are added to its
-  training sessions, a recorded deviation from Section 3 (GES-98). The selection on validation
-  (FR-25) is made in Sprint 7.
+- No recognizer is selected in Sprint 6 (GES-98); the selection on validation (FR-25) is made in
+  Sprint 7.
 - The settings of every recognizer were fixed in advance (Confluence page "Sprint 5 Fixed Model
   Settings").
-- The results are per fold; NFR-01 to NFR-03 are not claimed as met (protocol Section 2).
-- Where a participant was recorded in one room only, or a room with one participant only, a
-  held-out participant or held-out room fold changes both: its result includes the room
-  difference as well as the participant difference.
-- Later work: the macro-F1 from the pooled test predictions of all folds (GES-98, question 5),
-  its confidence interval (FR-32) and the selection by validation macro-F1 (FR-25).
+- The targets are for the selected recognizer; a target status does not accept a requirement.
+
+Per comparison, the notes are worked out from its sessions, as counts without codes:
+
+- validation: how many folds had validation sessions, and that they were added to training;
+- rooms: the number of rooms and folds, and the test sessions per fold;
+- the number of distinct (participant, room) pairs;
+- overlap: for held-out participant, the share of test sessions whose room is also on the training
+  side of their fold; for held-out room, the share whose participant is. The training side is
+  training and validation;
+- test sessions without a usable window and folds without a result, if there are any.
 
 ## Later work
 
-- Confidence intervals from resampling complete test sessions (FR-32, NFR-01) and of the paired
-  difference (NFR-03).
-- The macro-F1 from the pooled test predictions of all folds (GES-98, question 5).
 - Model selection on validation sessions (FR-25, Sprint 7).
 
 ## Tests
@@ -338,14 +369,17 @@ They run without torch, on synthetic sessions (`gestura.processing.synthetic`) w
 recognizers and stand-ins for `gestura.dataset.version` and `gestura.models.fixed`
 (`tests/evaluation/compare_fakes.py`), so they also run before GES-85 is on main:
 
-- `test_metrics.py`: the metrics on small hand-computed examples.
+- `test_metrics.py`: the metrics on small hand-computed examples, among them the pooled macro-F1,
+  its interval and the paired difference.
 - `test_compare.py`: the runner: perfect and constant fakes, training only on training windows,
   the CNN seeds, the NFR-03 difference, skipped windows, rejected folds, check 7 on what the
   recognizers are fitted on, the three comparisons on sessions with several rooms and days (the
   folds of `splits.py`, fitting on training and validation windows, the recorded validation use),
   the Mantis weights check, and the dataset version (only its sessions are used; a `VersionError`
-  or an unreadable session stops the run before any model is made).
+  or an unreadable session stops the run before any model is made); the pooled folds and the
+  overlap counts on a hand-made fold set.
 - `test_report.py`: the JSON and the summary, one part per comparison, the per-session table and spread, the pooled
-  matrix label, the fixed notes, the library versions without torch, Python and the platform,
+  table, the targets (their numbers are compared with the protocol) and each status, the fixed and
+  the derived notes, a summary without ids and codes, the library versions without torch, Python and the platform,
   the dataset version and its `content_sha256`, and the command line with its exit codes (a
   `VersionError` gives 2).

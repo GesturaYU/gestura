@@ -20,9 +20,9 @@ defaults and no Normalizer; the recognizers have fixed settings
 on the training and validation windows of the fold only and predicts the same test windows, in
 window order.
 
-The scores (gestura.evaluation.metrics) are per fold and per test session. The value from the
-pooled test predictions of all folds and its confidence interval (GES-98, question 5; FR-32) are
-later work.
+The reported value of each comparison comes from the pooled test predictions of all folds, with
+95 % confidence intervals that resample complete test sessions (GES-98, question 5; FR-32); the
+scores per fold and per test session are kept too (gestura.evaluation.metrics).
 
     from gestura.evaluation.compare import compare
     result = compare("<private folder>/Gestura CSI Recordings", "csi-v1",
@@ -32,12 +32,13 @@ later work.
         [--comparison participant|day|room|all] [--models threshold,cnn,mantis]
         [--mantis-weights <folder>] [--out <file.json>]
 
-Prints a Markdown summary with one section per comparison (gestura.evaluation.report); --out
-writes the full result as JSON, one key per comparison, and must be outside the repository,
-because the session ids of real sessions stay in the private folder. Exit code 0: every fold
-gave a result; 1: a fold was rejected, or a comparison that was asked for has no fold with a
-result; 2: no session under the path, the dataset version does not match the files
-(VersionError), a session cannot be loaded, or mantis is run without --mantis-weights.
+Prints a Markdown summary with one section per comparison (gestura.evaluation.report), without
+session ids, dates or participant and room codes, so that it can be committed; --out writes the
+full result as JSON, one key per comparison, and must be outside the repository, because the
+session ids and codes of real sessions stay in the private folder. Exit code 0: every fold gave
+a result; 1: a fold was rejected, or a comparison that was asked for has no fold with a result;
+2: no session under the path, the dataset version does not match the files (VersionError), a
+session cannot be loaded, or mantis is run without --mantis-weights.
 """
 from __future__ import annotations
 
@@ -153,16 +154,50 @@ class RejectedFold:
 
 
 @dataclass(frozen=True)
+class PooledModel:
+    """One recognizer over the pooled test predictions of all folds with a result: its scores,
+    and the paired difference from the threshold reference (None for the reference itself, or
+    when it is not run)."""
+    scores: metrics.PooledScores
+    difference: metrics.PooledDifference | None
+
+
+@dataclass(frozen=True)
+class SessionFacts:
+    """What the sessions of the folds with a result say about the comparison: counts only, no
+    codes.
+
+    `rooms`, `participants` and `pairs` (participant, room) are the distinct values over the
+    training, validation and test sessions. `test_sessions` is the number of test sessions per
+    fold. `shared` counts the test sessions whose room (held-out participant) or participant
+    (held-out room) is also on the training side of their fold, training and validation; None
+    for held-out day.
+    """
+    folds: int
+    folds_with_validation: int
+    rooms: int
+    participants: int
+    pairs: int
+    test_sessions: tuple
+    shared: int | None
+
+
+@dataclass(frozen=True)
 class Comparison:
     """One comparison (`comparison`, a name of splits.COMPARISONS) on one dataset: a result per
     passed fold, the rejected folds, the models and seeds run, notes, the schema_version values
     of the sessions, and the dataset version with its content_sha256 (GES-85; protocol Section
-    6, "Versions")."""
+    6, "Versions"). `pooled` holds a PooledModel per model over all folds (empty when no fold
+    gave a result), `facts` the SessionFacts and `session_ids` every session of the version, in
+    order of start time."""
     comparison: str
     folds: tuple
     rejected: tuple
     models: tuple
     seeds: dict
+    pooled: dict
+    facts: SessionFacts
+    session_ids: tuple
     notes: tuple = ()
     schema_versions: tuple = ()
     dataset_version: str = ""
@@ -218,6 +253,53 @@ def _run_model(model, seeds, make, rate_hz, fit, test, mantis_weights):
         session_macro_f1={sid: metrics.seed_summary([r.sessions[sid].macro_f1 for r in results])
                           for sid in test_sessions},
     )
+
+
+def pool(folds, models) -> dict:
+    """The models on the pooled test predictions of all `folds` (FoldResults): a PooledModel per
+    model, empty without folds. Each test session is in exactly one fold."""
+    if not folds:
+        return {}
+    session_ids = [sid for f in folds for sid in f.models[models[0]].session_macro_f1]
+    twice = [sid for sid, n in Counter(session_ids).items() if n > 1]
+    if twice:
+        raise ValueError(f"test sessions in more than one fold: {', '.join(twice)}")
+    matrices = {}
+    for model in models:
+        n_seeds = len(folds[0].models[model].seeds)
+        matrices[model] = np.array(  # (seeds, test sessions, 4, 4), sessions in the same order
+            [[s.confusion for f in folds for s in f.models[model].seeds[i].sessions.values()]
+             for i in range(n_seeds)])
+    return {model: PooledModel(
+                metrics.pooled_scores(m),
+                metrics.pooled_difference(m, matrices[REFERENCE])
+                if REFERENCE in matrices and model != REFERENCE else None)
+            for model, m in matrices.items()}
+
+
+def session_facts(comparison, folds, sessions) -> SessionFacts:
+    """SessionFacts of `folds` (anything with train_ids, validation_ids and test_ids) of
+    `comparison`, a name of splits.COMPARISONS."""
+    by_id = {s.session_id: s for s in sessions}
+    shared_field = {splits.HELD_OUT_PARTICIPANT: "room_id",
+                    splits.HELD_OUT_ROOM: "participant_code"}.get(comparison)
+    shared = None if shared_field is None else 0
+    used = set()
+    for fold in folds:
+        side = tuple(fold.train_ids) + tuple(fold.validation_ids)
+        used.update(side, fold.test_ids)
+        if shared_field:
+            known = {getattr(by_id[sid], shared_field) for sid in side}
+            shared += sum(getattr(by_id[sid], shared_field) in known for sid in fold.test_ids)
+    infos = [by_id[sid] for sid in used]
+    return SessionFacts(
+        folds=len(folds),
+        folds_with_validation=sum(bool(f.validation_ids) for f in folds),
+        rooms=len({s.room_id for s in infos}),
+        participants=len({s.participant_code for s in infos}),
+        pairs=len({(s.participant_code, s.room_id) for s in infos}),
+        test_sessions=tuple(len(f.test_ids) for f in folds),
+        shared=shared)
 
 
 def _skipped(windows, test_ids):
@@ -323,7 +405,10 @@ def compare_all(root, dataset_version: str, make: Callable | None = None,
         rejected = [RejectedFold(fold, tuple(failures)) for fold, failures in failed] + rejected
         out.append(Comparison(
             comparison=name, folds=tuple(results), rejected=tuple(rejected), models=models,
-            seeds=seeds, notes=notes,
+            seeds=seeds, pooled=pool(results, models),
+            facts=session_facts(name, results, sessions),
+            # The session id holds the UTC start time, so it sorts by start time.
+            session_ids=tuple(sorted(s.session_id for s in sessions)), notes=notes,
             schema_versions=tuple(sorted({s.schema_version for s in sessions})),
             dataset_version=dataset_version, content_sha256=content_sha256))
     return tuple(out)
