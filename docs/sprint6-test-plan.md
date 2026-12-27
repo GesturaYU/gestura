@@ -53,7 +53,7 @@ All pairs use one receiver, channel 11, 20 MHz (HT20), ESP-NOW at a configured 1
 |---|---|---|---|---|---|---|
 | HW-S6-EC | Efecan Cengiz | Home, campus (reference) | Sender B1, receiver B2 | 0.79 m (home, 1.04 m apart; GES-103) | 4d7d4f2 | 2026-12-16 (home), 2026-12-21 (campus) |
 | HW-S6-MA | Mert Aydul | Home | Sender B5, receiver B6 (USB serial 5D28131290), new boards; flashed with the firmware of 4d7d4f2 (ESP-IDF v5.5.6, built at e657a56, firmware files unchanged) | 0.38 m | 4d7d4f2 | 2026-12-20 |
-| HW-S6-MBD | Mustafa Batu Demir's pair, recorded by Mustafa Batu Demir, uploaded by Mert Aydul | Home (Mert Aydul's room) | Sender B7, receiver B8 (USB serial 5D28133000); flashed and checked by Mert Aydul on 24 Dec. A first receiver (USB serial 5D28131878) failed C20 and is not used | 0.38 m | 4d7d4f2 | 2026-12-24 |
+| HW-S6-MBD | Mustafa Batu Demir's pair, recorded by Mustafa Batu Demir, uploaded by Mert Aydul | Home (Mert Aydul's room) | Sender B7, receiver B8 (USB serial 5D28133000); flashed and checked by Mustafa Batu Demir on 24 Dec. A first receiver (USB serial 5D28131878) failed C20 and is not used | 0.38 m | 4d7d4f2 | 2026-12-24 |
 | HW-S6-MD | Muhammet Demir | Home | Sender B4, receiver B3 | 0.55 m | 83af062 (recorded in `session.json`; the firmware files are identical to 4d7d4f2) | 2026-12-19 |
 | HW-S6-SG | Sadıkhan Görmüş | Home | _to fill_ | _to fill_ | 4d7d4f2 | _before first session_ |
 
