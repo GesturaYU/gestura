@@ -53,6 +53,14 @@ FIXED_NOTES = (
 MACRO_F1_TARGETS = {splits.HELD_OUT_DAY: 0.70, splits.HELD_OUT_PARTICIPANT: 0.60,
                     splits.HELD_OUT_ROOM: 0.50}
 LOWEST_F1_TARGETS = {splits.HELD_OUT_DAY: 0.40}
+# Why sessions are in no fold (splits.EXCLUDED_REASONS), as the notes say it.
+LEFT_OUT = {"continuous_no_gesture": "continuous recordings",
+            "final_demo": "in the final demonstration room",
+            "one_recording_day": "in a room with one recording day"}
+LOWEST_F1_NOTE = ("Lowest per-class F1 of a recognizer with several seeds: the pooled table first "
+                  "averages the F1 of each class over the seeds and then takes the lowest class "
+                  "(seed-averaged); the fold tables take the lowest class F1 of any single seed "
+                  "(worst seed), so they can be lower for the same predictions.")
 REACHED, BELOW, NOT_MEASURED = "reached", "below target", "not measured"
 METRIC_DEFINITION = (
     "Unit: one window per trial (GES-87 default). Per-class precision, recall and F1 from the "
@@ -243,6 +251,12 @@ def derived_notes(comparison):
     """Notes on one comparison worked out from its sessions (Comparison.facts): counts only, no
     participant or room codes."""
     facts, notes = comparison.facts, []
+    if comparison.folds or comparison.rejected:
+        n_left_out = sum(comparison.left_out.values())
+        why = "; ".join(f"{n} {LEFT_OUT[reason]}"
+                        for reason, n in sorted(comparison.left_out.items()))
+        notes.append(f"Sessions left out of this comparison: {n_left_out} of "
+                     f"{len(comparison.session_ids)}{f' ({why})' if why else ''}.")
     if facts.folds:
         used = ("; they were added to training (GES-98, recorded deviation from Section 3)"
                 if facts.folds_with_validation else "")
@@ -379,13 +393,16 @@ def _pooled_lines(comparison):
     if not pooled:
         out += ["No fold gave a result."]
     else:
-        out += _table(["Recognizer", "Macro-F1 [95 % CI]", "Lowest per-class F1",
+        out += _table(["Recognizer", "Macro-F1 [95 % CI]",
+                       "Lowest per-class F1 (seed-averaged)",
                        "Difference from threshold [95 % CI]", "Folds", "Test sessions"],
                       [[name, _with_ci(m["macro_f1"]["mean"], m["ci95"]),
                         f"{_num(m['lowest_f1'])} ({m['lowest_class']})",
                         "-" if m["difference"] is None else
                         _with_ci(m["difference"]["value"], m["difference"]["ci95"], signed=True),
                         m["folds"], m["test_sessions"]] for name, m in pooled.items()])
+        if any(len(m["seeds"]) > 1 for m in pooled.values()):
+            out += ["", LOWEST_F1_NOTE]
         reasons = {m["ci95"]["not_available"] for m in pooled.values()} - {None}
         out += ["", *(f"Confidence interval not available: {r}." for r in sorted(reasons))]
         out += [""] if reasons else []
@@ -444,7 +461,7 @@ def _comparison_lines(comparison_name, comparison, numbers):
                          f"{_num(lowest['lowest_f1'])} ({lowest['lowest_class']})",
                          _num(fold["differences"].get(name), signed=True)])
         out += _table(["Model", "Seeds", "Macro-F1 (seed mean)", "SD",
-                       "Lowest per-class F1 (lowest seed)", "Difference from threshold"], rows)
+                       "Lowest per-class F1 (worst seed)", "Difference from threshold"], rows)
         out += [""]
         out += _table(["Model", *(f"F1 {c}" for c in CLASS_LABELS)],
                       [[name, *(_num(_mean_f1(m["seeds"], c)) for c in CLASS_LABELS)]

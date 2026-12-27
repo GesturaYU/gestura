@@ -13,8 +13,9 @@ from compare_fakes import (Fake, add_session, constant_answer, install_fixed, in
 from gestura.evaluation import metrics, report, splits
 from gestura.evaluation.compare import (NOTE_NO_REFERENCE, VALIDATION_ADDED, compare, compare_all,
                                         main)
-from gestura.evaluation.report import (FIXED_NOTES, LOWEST_F1_TARGETS, MACRO_F1_TARGETS,
-                                       POOLED_LABEL, SETTINGS_PAGE, derived_notes,
+from gestura.evaluation.report import (FIXED_NOTES, LEFT_OUT, LOWEST_F1_NOTE,
+                                       LOWEST_F1_TARGETS, MACRO_F1_TARGETS, POOLED_LABEL,
+                                       SETTINGS_PAGE, derived_notes,
                                        library_versions, report_dict, session_table,
                                        summary_markdown, target_rows)
 from gestura.processing import load_windows
@@ -255,6 +256,7 @@ def test_fixed_notes_are_always_written(result, commit):
 def test_derived_notes_come_from_the_sessions(two, result, recorded):
     # P1 and P2 in one room, one session each: no validation, every test room also in training.
     assert derived_notes(result) == [
+        "Sessions left out of this comparison: 0 of 2.",
         "Validation: 0 of 2 folds had validation sessions.",
         "Rooms: 1 room, 2 folds; test sessions per fold: 1, 1.",
         "Participants and rooms: 2 distinct (participant, room) pairs from 2 participants and 1 "
@@ -264,14 +266,38 @@ def test_derived_notes_come_from_the_sessions(two, result, recorded):
         "participant difference."]
     facts = replace(result.facts, folds_with_validation=2, shared=1)
     notes = derived_notes(replace(result, comparison="held_out_room", facts=facts))
-    assert notes[0] == ("Validation: 2 of 2 folds had validation sessions; they were added to "
+    assert notes[1] == ("Validation: 2 of 2 folds had validation sessions; they were added to "
                         "training (GES-98, recorded deviation from Section 3).")
-    assert notes[3].startswith("Overlap: 1 of 2 test sessions (50 %) are of a participant who is")
-    assert len(derived_notes(replace(result, comparison="held_out_day"))) == 3
+    assert notes[4].startswith("Overlap: 1 of 2 test sessions (50 %) are of a participant who is")
+    assert len(derived_notes(replace(result, comparison="held_out_day"))) == 4
     partial = compare(recorded, "csi-test", models=("threshold",),
                       make=lambda model, rate_hz, seed: Fake(constant_answer))
     assert derived_notes(partial)[-1] == (
         "1 of 2 folds gave no result and are not in the pooled predictions.")
+
+
+def test_the_sessions_left_out_are_counted_with_the_reason(result, commit):
+    assert set(LEFT_OUT) == set(splits.EXCLUDED_REASONS) - {"held_out_recorder"}
+    day = replace(result, comparison="held_out_day", session_ids=result.session_ids + ("x",) * 6,
+                  left_out={"one_recording_day": 1, "continuous_no_gesture": 5})
+    line = ("Sessions left out of this comparison: 6 of 8 (5 continuous recordings; 1 in a room "
+            "with one recording day).")
+    assert derived_notes(day)[0] == line
+    assert f"- {line}" in summary_markdown(report_dict([day]))
+
+
+def test_the_two_lowest_f1_values_are_labelled_and_explained(two, result, commit):
+    summary = summary_markdown(report_dict([result]))
+    pooled, folds = summary.split("### Fold 1")
+    assert "Lowest per-class F1 (seed-averaged)" in pooled and LOWEST_F1_NOTE in pooled
+    assert "Lowest per-class F1 (worst seed)" in folds
+    assert "seed-averaged" not in folds and "Lowest per-class F1 (worst seed)" not in pooled
+    # The cnn: 0.600 seed-averaged in the pooled table, 0.000 for the worst seed in each fold.
+    assert "| 0.600 (push) |" in pooled and folds.count("| 0.493 | 0.000 (push) |") == 2
+    # Only one seed: both tables agree and need no explanation.
+    root, _, answers = two
+    one = compare(root, "csi-test", make=fake_make(answers), models=("threshold",))
+    assert LOWEST_F1_NOTE not in summary_markdown(report_dict([one]))
 
 
 def test_comparison_notes_follow_the_fixed_notes(two, commit):

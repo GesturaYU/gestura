@@ -2,6 +2,7 @@
 for gestura.dataset.version and gestura.models.fixed (no torch)."""
 import json
 import os
+from dataclasses import replace
 
 import pytest
 
@@ -11,7 +12,7 @@ from compare_fakes import (NO_SKIPS, Fake, add_session, constant_answer, install
 from gestura.evaluation.compare import (COMPARISONS, DEFAULT_SEEDS, NOTE_NO_REFERENCE,
                                         VALIDATION_ADDED, VALIDATION_NONE, Comparison,
                                         SessionFacts, SessionLoadError, compare, compare_all,
-                                        pool, session_facts)
+                                        left_out, pool, session_facts)
 from gestura.evaluation.splits import (FOLD_BUILDERS, NO_FOLD, CheckFailure, Fold, SessionInfo,
                                        load_session_infos)
 from gestura.processing import load_windows
@@ -417,6 +418,21 @@ def test_session_facts_on_a_hand_made_fold_set():
     day = session_facts("held_out_day", [fold("held_out_day", "R3", "d", "", "e")], sessions)
     assert day == SessionFacts(folds=1, folds_with_validation=0, rooms=1, participants=1,
                                pairs=1, test_sessions=(1,), shared=None)
+
+
+def test_left_out_counts_the_sessions_in_no_fold():
+    sessions = [info("a", "P1", "R1"), replace(info("b", "P1", "R1"), recording_date="2026-12-21"),
+                info("c", "P2", "R2"),                                      # one recording day
+                replace(info("d", "P2", "R2"), session_type="continuous_no_gesture"),
+                replace(info("e", "P1", "R1"), session_type="continuous_no_gesture"),
+                replace(info("f", "P2", "R3"), room_role="final_demo")]
+    always = {"continuous_no_gesture": 2, "final_demo": 1}
+    assert left_out(FOLD_BUILDERS["held_out_participant"](sessions)) == always
+    assert left_out(FOLD_BUILDERS["held_out_room"](sessions)) == always
+    assert left_out(FOLD_BUILDERS["held_out_day"](sessions)) == {**always, "one_recording_day": 1}
+    # P2 recorded a: a is left out of the fold of P2 only, so it is not counted.
+    sessions[0] = replace(sessions[0], recorder_code="P2", recorder_in_room=True)
+    assert left_out(FOLD_BUILDERS["held_out_participant"](sessions)) == always
 
 
 def test_an_unknown_comparison_stops_before_any_session_is_loaded(tmp_path):

@@ -236,7 +236,7 @@ Sprint 5 ones.
 | Confusion matrix | 4×4 counts; rows are the true class, columns the predicted class. |
 | Precision, recall, F1 | Per class, from the confusion matrix, with `zero_division=0`. |
 | Macro-F1 | The unweighted mean of the per-class F1 over all four classes (NFR-01). A class with no true and no predicted window counts as 0. |
-| Lowest per-class F1 | Reported with its class (NFR-02). In the pooled result of a recognizer with several seeds: the lowest of the seed-mean F1 values of the classes. |
+| Lowest per-class F1 | Reported with its class (NFR-02). In the pooled result of a recognizer with several seeds: the lowest of the seed-mean F1 values of the classes ("seed-averaged"). The fold tables show the lowest class F1 of any single seed ("worst seed"), so they can be lower for the same predictions. |
 | Seeds | For the CNN, the mean and the sample standard deviation (ddof=1) of the macro-F1 over the seeds, and the confusion matrices of all seeds added up. |
 | Difference (NFR-03) | Macro-F1 of a recognizer minus that of the threshold reference, pooled and per fold, on the same test windows; the seed mean for the CNN. Left out with a note when the threshold is not run. |
 
@@ -347,6 +347,9 @@ also holds its rejected folds with their failures, its per-session table and its
 
 Per comparison, the notes are worked out from its sessions, as counts without codes:
 
+- sessions left out: how many sessions of the version are in no fold, and why (continuous
+  recordings, the final demonstration room, or a room with one recording day in the held-out day
+  comparison);
 - validation: how many folds had validation sessions, and that they were added to training;
 - rooms: the number of rooms and folds, and the test sessions per fold;
 - the number of distinct (participant, room) pairs;

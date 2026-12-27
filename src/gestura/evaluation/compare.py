@@ -189,7 +189,8 @@ class Comparison:
     of the sessions, and the dataset version with its content_sha256 (GES-85; protocol Section
     6, "Versions"). `pooled` holds a PooledModel per model over all folds (empty when no fold
     gave a result), `facts` the SessionFacts and `session_ids` every session of the version, in
-    order of start time."""
+    order of start time. `left_out` counts the sessions that are in no fold, per reason of
+    splits.EXCLUDED_REASONS."""
     comparison: str
     folds: tuple
     rejected: tuple
@@ -198,6 +199,7 @@ class Comparison:
     pooled: dict
     facts: SessionFacts
     session_ids: tuple
+    left_out: dict
     notes: tuple = ()
     schema_versions: tuple = ()
     dataset_version: str = ""
@@ -300,6 +302,14 @@ def session_facts(comparison, folds, sessions) -> SessionFacts:
         pairs=len({(s.participant_code, s.room_id) for s in infos}),
         test_sessions=tuple(len(f.test_ids) for f in folds),
         shared=shared)
+
+
+def left_out(folds) -> dict:
+    """How many sessions are on no side of any of `folds` (splits.Fold), per reason. A session
+    that is left out of some folds only, by the recorder rule, is not counted."""
+    used = {sid for f in folds for sid in f.train_ids + f.validation_ids + f.test_ids}
+    reasons = {sid: reason for f in folds for sid, reason in f.excluded if sid not in used}
+    return dict(Counter(reasons.values()))
 
 
 def _skipped(windows, test_ids):
@@ -408,7 +418,8 @@ def compare_all(root, dataset_version: str, make: Callable | None = None,
             seeds=seeds, pooled=pool(results, models),
             facts=session_facts(name, results, sessions),
             # The session id holds the UTC start time, so it sorts by start time.
-            session_ids=tuple(sorted(s.session_id for s in sessions)), notes=notes,
+            session_ids=tuple(sorted(s.session_id for s in sessions)),
+            left_out=left_out(folds), notes=notes,
             schema_versions=tuple(sorted({s.schema_version for s in sessions})),
             dataset_version=dataset_version, content_sha256=content_sha256))
     return tuple(out)
