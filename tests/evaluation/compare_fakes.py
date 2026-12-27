@@ -14,17 +14,19 @@ from gestura.processing.synthetic import make_synthetic_session
 NO_SKIPS = {reason: 0 for reason in SKIP_REASONS}
 
 
-def add_session(root, participant, day, recorder=None, **kwargs):
-    """A synthetic session of `participant` on 1 + `day` December. Self-recorded unless
+def add_session(root, participant, day, recorder=None, room="R1", hour=9, **kwargs):
+    """A synthetic session of `participant` in `room` on 1 + `day` December. Self-recorded unless
     `recorder` is given, in which case the recorder was in the room (the synthetic writer
     always writes P1 recorded by P2, so session.json is changed as in test_splits.py). Each
-    day gets its own CSI seed, so no two sessions have identical windows."""
+    day and hour gets its own CSI seed, so no two sessions have identical windows."""
     folder = make_synthetic_session(
-        root, start_utc=datetime(2026, 12, 1 + day, 9, tzinfo=timezone.utc), seed=day, **kwargs)
+        root, start_utc=datetime(2026, 12, 1 + day, hour, tzinfo=timezone.utc),
+        seed=day + 100 * (hour - 9), **kwargs)
     path = os.path.join(folder, "session.json")
     with open(path, encoding="utf-8") as f:
         meta = json.load(f)
     meta["participant_code"] = participant
+    meta["room_id"] = room
     meta["recorder_code"] = recorder or participant
     meta["recorder_in_room"] = recorder is not None
     meta["other_people_count"] = 1 if recorder else 0

@@ -1,16 +1,20 @@
-"""GES-90: the comparison runner, on synthetic sessions with fake recognizers and stand-ins
+"""GES-90, GES-105: the comparison runner, on synthetic sessions with fake recognizers and stand-ins
 for gestura.dataset.version and gestura.models.fixed (no torch)."""
 import json
 import os
+from dataclasses import replace
 
 import pytest
 
 from compare_fakes import (NO_SKIPS, Fake, add_session, constant_answer, install_fixed,
                            install_version, lookup, perfect_answer, session_json_path,
                            version_sha256)
-from gestura.evaluation.compare import (DEFAULT_SEEDS, NOTE_NO_REFERENCE, Comparison,
-                                        SessionLoadError, compare)
-from gestura.evaluation.splits import CheckFailure
+from gestura.evaluation.compare import (COMPARISONS, DEFAULT_SEEDS, NOTE_NO_REFERENCE,
+                                        VALIDATION_ADDED, VALIDATION_NONE, Comparison,
+                                        SessionFacts, SessionLoadError, compare, compare_all,
+                                        left_out, pool, session_facts)
+from gestura.evaluation.splits import (FOLD_BUILDERS, NO_FOLD, CheckFailure, Fold, SessionInfo,
+                                       load_session_infos)
 from gestura.processing import load_windows
 
 
@@ -37,8 +41,11 @@ def test_perfect_fake_gives_macro_f1_one_and_a_diagonal_matrix(two):
                      models=("threshold",))
     assert isinstance(result, Comparison)
     assert result.rejected == ()
+    assert result.comparison == "held_out_participant"
     assert [f.held_out for f in result.folds] == ["P1", "P2"]
     for fold in result.folds:
+        assert fold.comparison == "held_out_participant"
+        assert fold.validation_ids == () and fold.validation_use == VALIDATION_NONE == "none"
         model = fold.models["threshold"]
         assert model.macro_f1.mean == 1.0 and model.macro_f1.sd is None
         (seed,) = model.seeds
@@ -242,18 +249,198 @@ def test_a_fold_rejected_by_the_recorder_rule_gives_no_result(recorded):
     assert rejected.failures == (CheckFailure(0, "the fold is not usable: no training sessions"),)
 
 
-def test_a_fold_with_validation_sessions_stops_with_the_fr_25_error(tmp_path):
-    for i, participant in enumerate(("P1", "P2", "P3")):
-        add_session(tmp_path, participant, i, counts={"push": 1, "no_gesture": 1})
-    calls = []
+# -- the three comparisons, with validation sessions (GES-105) -------------------------------
+@pytest.fixture(scope="module")
+def rooms(tmp_path_factory):
+    """Three participants in three rooms, 1 push and 1 no_gesture per session. R1 has three
+    days, R2 two (the first on R1's first date) and R3 one. Returns (root, ids, windows)."""
+    root = tmp_path_factory.mktemp("rooms")
+    ids = {}
+    for name, participant, room, day, hour in (
+            ("R1-a", "P1", "R1", 0, 9), ("R1-b", "P1", "R1", 1, 9), ("R1-c", "P1", "R1", 2, 9),
+            ("R2-a", "P2", "R2", 0, 12), ("R2-b", "P3", "R2", 3, 9), ("R3-a", "P3", "R3", 4, 9)):
+        ids[name] = add_session(root, participant, day, room=room, hour=hour,
+                                counts={"push": 1, "no_gesture": 1})
+    return str(root), ids, load_windows(str(root))
+
+
+# comparison -> (held out, training, validation, test) per fold.
+EXPECTED = {
+    "participant": [("P1", ["R2-b", "R3-a"], ["R2-a"], ["R1-a", "R1-b", "R1-c"]),
+                    ("P2", ["R1-a", "R1-b", "R1-c"], ["R2-b", "R3-a"], ["R2-a"]),
+                    ("P3", ["R2-a"], ["R1-a", "R1-b", "R1-c"], ["R2-b", "R3-a"])],
+    "day": [("R1 2026-12-03; R2 2026-12-04", ["R1-a", "R2-a"], ["R1-b"], ["R1-c", "R2-b"])],
+    "room": [("R1", ["R3-a"], ["R2-a", "R2-b"], ["R1-a", "R1-b", "R1-c"]),
+             ("R2", ["R1-a", "R1-b", "R1-c"], ["R3-a"], ["R2-a", "R2-b"]),
+             ("R3", ["R2-a", "R2-b"], ["R1-a", "R1-b", "R1-c"], ["R3-a"])]}
+
+
+@pytest.mark.parametrize("comparison", ["participant", "day", "room"])
+def test_each_comparison_runs_its_folds_fitted_on_train_and_validation(rooms, comparison):
+    root, ids, windows = rooms
+    table = lookup(windows)
+    log = []
+    result = compare(root, "csi-test", models=("threshold",), comparison=comparison,
+                     make=lambda model, rate_hz, seed: Fake(constant_answer, log))
+    name = COMPARISONS[comparison]
+    assert result.comparison == name and result.rejected == ()
+
+    # The folds are those of splits.py, and those worked out by hand.
+    built = FOLD_BUILDERS[name](load_session_infos(root))
+    assert [(f.comparison, f.held_out, f.train_ids, f.validation_ids, f.test_ids)
+            for f in result.folds] == [
+        (f.comparison, f.held_out, f.train_ids, f.validation_ids, f.test_ids) for f in built]
+    names = {sid: n for n, sid in ids.items()}
+    assert [(f.held_out, *(sorted(names[s] for s in side)
+                           for side in (f.train_ids, f.validation_ids, f.test_ids)))
+            for f in result.folds] == EXPECTED[comparison]
+
+    assert len(log) == 2 * len(result.folds)
+    for fold, fit, predict in zip(result.folds, log[0::2], log[1::2]):
+        assert fold.validation_use == VALIDATION_ADDED == (
+            "added to training (GES-98, recorded deviation from Section 3)")
+        side = fold.train_ids + fold.validation_ids
+        fitted = [table[x.tobytes()] for x in fit[1]]
+        assert len(fitted) == 2 * len(side)  # every window of every session, once
+        assert {sid for _, sid in fitted} == set(side)
+        assert fit[2] == [label for label, _ in fitted]  # labels line up with X
+        assert {table[x.tobytes()][1] for x in predict[1]} == set(fold.test_ids)
+
+
+def test_check_7_gets_the_validation_sessions_too(rooms, monkeypatch):
+    root, _, _ = rooms
+    from gestura.evaluation import compare as compare_module
+    seen = []
+    real = compare_module.splits.leakage_failures
+
+    def spy(fold, sessions, trials=None, fitted=None):
+        if fitted is not None:
+            seen.append((fold, fitted))
+        return real(fold, sessions, trials, fitted)
+
+    monkeypatch.setattr(compare_module.splits, "leakage_failures", spy)
+    compare_all(root, "csi-test", models=("threshold",),
+                make=lambda model, rate_hz, seed: Fake(constant_answer))
+    assert len(seen) == 7  # 3 participant folds, 1 day fold, 3 room folds
+    for fold, fitted in seen:
+        assert set(fitted["recognizer"]) == set(fold.train_ids + fold.validation_ids)
+
+
+def test_compare_all_loads_once_and_gives_the_results_of_each_comparison(rooms, monkeypatch):
+    root, _, _ = rooms
+    from gestura.evaluation import compare as compare_module
+    version = install_version(monkeypatch)
+    loads = []
+    monkeypatch.setattr(compare_module, "load_windows",
+                        lambda paths: loads.append(1) or load_windows(paths))
 
     def make(model, rate_hz, seed):
-        calls.append(model)
         return Fake(constant_answer)
 
-    with pytest.raises(NotImplementedError, match="FR-25.*Sprint 6"):
-        compare(str(tmp_path), "csi-test", make=make, models=("threshold",))
-    assert calls == []
+    results = compare_all(root, "csi-test", make=make, models=("threshold",))
+    assert [r.comparison for r in results] == ["held_out_participant", "held_out_day",
+                                               "held_out_room"]
+    assert loads == [1]
+    assert version.calls == [("load_version", "csi-test"), ("read_version", "csi-test")]
+    assert results[1] == compare(root, "csi-test", make=make, models=("threshold",),
+                                 comparison="day")
+
+
+def test_a_comparison_without_a_fold_gives_no_result_and_says_why(two):
+    root, ids, _ = two
+    folder = os.path.dirname(session_json_path(root, ids["P1"]))
+    with pytest.MonkeyPatch.context() as mp:
+        install_version(mp, {"one-day": [folder]})  # P1's session only: one recording day
+        result = compare(root, "one-day", models=("threshold",), comparison="day",
+                         make=lambda model, rate_hz, seed: Fake(constant_answer))
+    assert result.folds == () and result.rejected == () and result.pooled == {}
+    assert result.facts == SessionFacts(0, 0, 0, 0, 0, (), None)
+    assert result.notes == (f"no fold: {NO_FOLD['held_out_day']}",)
+
+
+def test_the_folds_are_pooled_with_each_test_session_once(two):
+    root, ids, windows = two
+    table, perfect = lookup(windows), perfect_answer(windows)
+
+    def right_on_p1(X):
+        return [table[x.tobytes()][0] if table[x.tobytes()][1] == ids["P1"] else "no_gesture"
+                for x in X]
+
+    def make(model, rate_hz, seed):
+        if model == "threshold":
+            return Fake(constant_answer)
+        return Fake(perfect if seed == 0 else right_on_p1)
+
+    result = compare(root, "csi-test", make=make, models=("threshold", "cnn"),
+                     seeds={"cnn": (0, 1)})
+    threshold, cnn = result.pooled["threshold"], result.pooled["cnn"]
+    assert threshold.difference is None and threshold.scores.n_sessions == 2
+    assert threshold.scores.confusion == ((0, 0, 0, 4),) * 4
+    assert threshold.scores.macro_f1.mean == pytest.approx(0.1)
+    # Seed 1: 2 of 4 right for each gesture (F1 2/3); no_gesture 4 right, 6 wrong (F1 4/7).
+    seed_1 = (2 + 4 / 7) / 4
+    assert [s.macro_f1 for s in cnn.scores.seeds] == pytest.approx([1.0, seed_1])
+    assert cnn.scores.macro_f1.mean == pytest.approx((1 + seed_1) / 2)
+    # Not the mean over the folds, (1 + (1 + 0.1) / 2) / 2.
+    assert cnn.difference.value == pytest.approx((1 + seed_1) / 2 - 0.1)
+    assert cnn.difference.interval.available
+    assert result.session_ids == (ids["P1"], ids["P2"])
+    with pytest.raises(ValueError, match="more than one fold"):
+        pool(result.folds + result.folds[:1], result.models)
+
+
+def info(session_id, participant, room):
+    return SessionInfo(session_id, "2026-12-20", participant, participant, False, room,
+                       "dataset", "cued_trials", "1.2.0")
+
+
+def test_session_facts_on_a_hand_made_fold_set():
+    # P1 in R1 and R2, P2 in R2, P3 in R3 (twice).
+    sessions = [info("a", "P1", "R1"), info("b", "P1", "R2"), info("c", "P2", "R2"),
+                info("d", "P3", "R3"), info("e", "P3", "R3"), info("unused", "P9", "R9")]
+
+    def fold(comparison, held_out, train, validation, test):
+        return Fold(comparison, held_out, tuple(train), tuple(validation), None, tuple(test))
+
+    participant = [fold("held_out_participant", "P1", "de", "c", "ab"),   # b: R2 through c
+                   fold("held_out_participant", "P2", "ab", "", "c"),     # c: R2 through b
+                   fold("held_out_participant", "P3", "ab", "c", "de")]   # R3: no
+    assert session_facts("held_out_participant", participant, sessions) == SessionFacts(
+        folds=3, folds_with_validation=2, rooms=3, participants=3, pairs=4,
+        test_sessions=(2, 1, 2), shared=2)
+
+    room = [fold("held_out_room", "R1", "bc", "de", "a"),                 # a: P1 through b
+            fold("held_out_room", "R2", "de", "a", "bc"),                 # b: P1 through a
+            fold("held_out_room", "R3", "a", "bc", "de")]                 # P3: no
+    facts = session_facts("held_out_room", room, sessions)
+    assert (facts.shared, facts.test_sessions, facts.folds_with_validation) == (2, (1, 2, 2), 3)
+
+    day = session_facts("held_out_day", [fold("held_out_day", "R3", "d", "", "e")], sessions)
+    assert day == SessionFacts(folds=1, folds_with_validation=0, rooms=1, participants=1,
+                               pairs=1, test_sessions=(1,), shared=None)
+
+
+def test_left_out_counts_the_sessions_in_no_fold():
+    sessions = [info("a", "P1", "R1"), replace(info("b", "P1", "R1"), recording_date="2026-12-21"),
+                info("c", "P2", "R2"),                                      # one recording day
+                replace(info("d", "P2", "R2"), session_type="continuous_no_gesture"),
+                replace(info("e", "P1", "R1"), session_type="continuous_no_gesture"),
+                replace(info("f", "P2", "R3"), room_role="final_demo")]
+    always = {"continuous_no_gesture": 2, "final_demo": 1}
+    assert left_out(FOLD_BUILDERS["held_out_participant"](sessions)) == always
+    assert left_out(FOLD_BUILDERS["held_out_room"](sessions)) == always
+    assert left_out(FOLD_BUILDERS["held_out_day"](sessions)) == {**always, "one_recording_day": 1}
+    # P2 recorded a: a is left out of the fold of P2 only, so it is not counted.
+    sessions[0] = replace(sessions[0], recorder_code="P2", recorder_in_room=True)
+    assert left_out(FOLD_BUILDERS["held_out_participant"](sessions)) == always
+
+
+def test_an_unknown_comparison_stops_before_any_session_is_loaded(tmp_path):
+    missing = str(tmp_path / "no such dataset")
+    with pytest.raises(ValueError, match="participant, day, room"):
+        compare(missing, "csi-test", models=("threshold",), comparison="held_out_day")
+    with pytest.raises(ValueError, match="participant, day, room"):
+        compare_all(missing, "csi-test", models=("threshold",), comparisons=())
 
 
 # -- dataset version (GES-85) ---------------------------------------------------------------
@@ -263,7 +450,6 @@ def test_only_the_sessions_of_the_version_are_used(tmp_path, monkeypatch):
     version = install_version(monkeypatch, {"csi-two": [folders["P1"], folders["P2"]]})
     table = lookup(load_windows(str(tmp_path)))  # the windows of all three sessions
     log = []
-    # With P3 the folds would have validation sessions and stop with the FR-25 error.
     result = compare(str(tmp_path), "csi-two", models=("threshold",),
                      make=lambda model, rate_hz, seed: Fake(constant_answer, log))
     assert version.calls == [("load_version", "csi-two"), ("read_version", "csi-two")]
