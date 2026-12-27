@@ -1,17 +1,20 @@
-"""Report of the recognizer comparison (GES-90): JSON-ready dict and Markdown summary.
+"""Report of the recognizer comparison (GES-90, GES-105): JSON-ready dict and Markdown summary.
 
-Turns a gestura.evaluation.compare.Comparison into what docs/evaluation-splits-v1.md, Section 6
-asks to report with each result: the metric definition, the sessions, the versions (the
-dataset version and its content_sha256 (GES-85), schema_version, code commit, libraries,
-Python and platform) and, per fold, the scores of every model. It adds two views over all folds:
+Turns the gestura.evaluation.compare.Comparison of each split into what
+docs/evaluation-splits-v1.md, Section 6 asks to report with each result: the metric definition,
+the sessions, the versions (the dataset version and its content_sha256 (GES-85), schema_version,
+code commit, libraries, Python and platform) and, per fold, the scores of every model and how the
+validation sessions were used. The comparisons are kept apart (Section 2.4): one key per
+comparison in the dict, one section per comparison in the summary. Each has two views over its
+folds:
 
 - the per-test-session table: the macro-F1 of every test session (the seed mean for a model
   with several seeds), with the lowest, the highest and the spread between them;
-- a pooled confusion matrix per model, an overview only: how folds are combined is open
-  question 5, so it is not the official result.
+- a pooled confusion matrix per model, an overview only: the value computed from the pooled test
+  predictions (GES-98, question 5) is later work, so it is not the official result.
 
-The fixed notes (FIXED_NOTES) are always written: the Sprint 5 result checks the pipeline and is
-not a measurement against the targets (Section 8).
+The fixed notes (FIXED_NOTES) are always written: the Sprint 6 settings, and that the targets of
+Section 2 are not claimed.
 """
 from __future__ import annotations
 
@@ -26,20 +29,21 @@ SETTINGS_PAGE = "Sprint 5 Fixed Model Settings"
 LIBRARIES = ("numpy", "scikit-learn")
 OPTIONAL_LIBRARIES = ("torch", "mantis-tsfm")
 POOLED_LABEL = ("Overview only, not the official result: the test predictions of all folds (and "
-                "of all seeds of a model) added up. How folds are combined is open question 5.")
+                "of all seeds of a model) added up. The macro-F1 from the pooled test "
+                "predictions (GES-98, question 5) is later work.")
 FIXED_NOTES = (
-    "Sprint 5 has no validation and no model selection: model selection on validation (FR-25) "
-    "moves to Sprint 6.",
+    "No recognizer is selected in Sprint 6: the validation sessions of a fold are added to its "
+    "training sessions, a recorded deviation from Section 3 of docs/evaluation-splits-v1.md "
+    "(GES-98). The selection on validation (FR-25) is made in Sprint 7.",
     f"The settings of every recognizer were fixed in advance (Confluence page "
     f"\"{SETTINGS_PAGE}\").",
-    "The result checks the pipeline from recording to report; it is not a measurement against "
-    "NFR-01 or NFR-02 (docs/evaluation-splits-v1.md, Section 8).",
-    "With one participant per room, each held-out participant fold also changes the room: a "
-    "fold result and a per-session result include the room difference as well as the "
-    "participant difference.",
-    "Later work: confidence intervals (FR-32), the selection by validation macro-F1 (FR-25), "
-    "the held-out day and held-out room comparisons, and how folds are combined (open question "
-    "5).",
+    "The results are per fold; NFR-01 to NFR-03 are not claimed as met "
+    "(docs/evaluation-splits-v1.md, Section 2).",
+    "Where a participant was recorded in one room only, or a room with one participant only, a "
+    "held-out participant or held-out room fold changes both: its result includes the room "
+    "difference as well as the participant difference.",
+    "Later work: the macro-F1 from the pooled test predictions of all folds (GES-98, question "
+    "5), its confidence interval (FR-32) and the selection by validation macro-F1 (FR-25).",
 )
 METRIC_DEFINITION = (
     "Unit: one window per trial (GES-87 default). Per-class precision, recall and F1 from the "
@@ -81,8 +85,11 @@ def _seed(r):
 
 def _fold(f):
     return {
+        "comparison": f.comparison,
         "held_out": f.held_out,
         "train_ids": list(f.train_ids),
+        "validation_ids": list(f.validation_ids),
+        "validation_use": f.validation_use,
         "test_ids": list(f.test_ids),
         "models": {name: {"macro_f1": _summary(m.macro_f1),
                           "seeds": [_seed(r) for r in m.seeds],
@@ -98,8 +105,9 @@ def _fold(f):
 
 def _rejected(r):
     fold = r.fold
-    return {"held_out": fold.held_out, "train_ids": list(fold.train_ids),
-            "validation_ids": list(fold.validation_ids), "test_ids": list(fold.test_ids),
+    return {"comparison": fold.comparison, "held_out": fold.held_out,
+            "train_ids": list(fold.train_ids), "validation_ids": list(fold.validation_ids),
+            "test_ids": list(fold.test_ids),
             "excluded": [{"session_id": sid, "reason": reason} for sid, reason in fold.excluded],
             "notes": list(fold.notes),
             "failures": [{"check": c.check, "message": c.message} for c in r.failures]}
@@ -130,7 +138,7 @@ def session_table(comparison):
 def pooled_confusion(comparison):
     """Per model, the summed confusion matrices of all folds (all seeds), with POOLED_LABEL.
 
-    An overview only, not the official combination of folds (open question 5). None for a
+    An overview only, not the official combination of folds (GES-98, question 5). None for a
     model when no fold gave a result.
     """
     matrices = {}
@@ -140,28 +148,39 @@ def pooled_confusion(comparison):
     return {"label": POOLED_LABEL, "models": matrices}
 
 
-def report_dict(comparison):
-    """The whole comparison as a JSON-ready dict (Section 6)."""
+def _comparison(c):
+    return {
+        "folds": [_fold(f) for f in c.folds],
+        "rejected": [_rejected(r) for r in c.rejected],
+        "session_table": session_table(c),
+        "pooled_confusion": pooled_confusion(c),
+        "notes": list(c.notes),
+    }
+
+
+def report_dict(comparisons):
+    """The Comparisons of one run (compare_all) as a JSON-ready dict (Section 6).
+
+    What they share (versions, models, seeds, fixed notes) is at the top; "comparisons" holds
+    the results of each comparison under its name (splits.COMPARISONS), in the order run.
+    """
+    first = comparisons[0]
     return {
         "issue": "GES-90",
-        "comparison": splits.HELD_OUT_PARTICIPANT,
-        "dataset_version": comparison.dataset_version,
-        "content_sha256": comparison.content_sha256,
+        "dataset_version": first.dataset_version,
+        "content_sha256": first.content_sha256,
         "code_commit": splits.code_commit(),
         "settings_page": SETTINGS_PAGE,
-        "schema_versions": list(comparison.schema_versions),
-        "models": list(comparison.models),
-        "seeds": {m: list(s) for m, s in comparison.seeds.items()},
+        "schema_versions": list(first.schema_versions),
+        "models": list(first.models),
+        "seeds": {m: list(s) for m, s in first.seeds.items()},
         "libraries": library_versions(),
         "python": platform.python_version(),
         "platform": platform.platform(),
         "class_labels": list(CLASS_LABELS),
         "metric_definition": METRIC_DEFINITION,
-        "folds": [_fold(f) for f in comparison.folds],
-        "rejected": [_rejected(r) for r in comparison.rejected],
-        "session_table": session_table(comparison),
-        "pooled_confusion": pooled_confusion(comparison),
-        "notes": list(FIXED_NOTES) + list(comparison.notes),
+        "notes": list(FIXED_NOTES),
+        "comparisons": {c.comparison: _comparison(c) for c in comparisons},
     }
 
 
@@ -188,8 +207,9 @@ def _mean_f1(seeds, label):
 
 
 def summary_markdown(report):
-    """A Markdown summary of report_dict(...), for pasting into a Confluence page."""
-    out = ["# Recognizer comparison, held-out participant (GES-90)", "",
+    """A Markdown summary of report_dict(...), for pasting into a Confluence page: the versions
+    and notes, then one section per comparison."""
+    out = ["# Recognizer comparison (GES-90)", "",
            f"- Dataset version: {report['dataset_version']}",
            f"- Content SHA-256: {report['content_sha256']}",
            f"- Code commit: {report['code_commit']}",
@@ -204,9 +224,25 @@ def summary_markdown(report):
     out += [f"- {note}" for note in report["notes"]]
     out += ["", "## Metric definition", "", report["metric_definition"]]
 
-    for fold in report["folds"]:
-        out += ["", f"## Fold: {fold['held_out']} held out", "",
+    for name, comparison in report["comparisons"].items():
+        out += _comparison_lines(name, comparison)
+    return "\n".join(out) + "\n"
+
+
+def _comparison_lines(comparison_name, comparison):
+    """The section of one comparison."""
+    title = comparison_name.replace("_", " ").capitalize().replace("Held out", "Held-out")
+    out = ["", f"## {title}"]
+    if comparison["notes"]:
+        out += ["", *(f"- {note}" for note in comparison["notes"])]
+
+    for fold in comparison["folds"]:
+        validation = fold["validation_use"]
+        if fold["validation_ids"]:
+            validation = f"{', '.join(fold['validation_ids'])}; {validation}"
+        out += ["", f"### Fold: {fold['held_out']} held out", "",
                 f"- Training sessions: {', '.join(fold['train_ids'])}",
+                f"- Validation sessions: {validation}",
                 f"- Test sessions: {', '.join(fold['test_ids'])}",
                 "- Test windows per class: " + ", ".join(
                     f"{c} {n}" for c, n in fold["test_windows"].items()),
@@ -230,9 +266,9 @@ def summary_markdown(report):
             out += ["", f"Confusion matrix, {name} ({seeds}):", ""]
             out += _confusion_lines(m["summed_confusion"])
 
-    out += ["", "## Per test session", ""]
-    for name, entry in report["session_table"].items():
-        out += [f"### {name}", ""]
+    out += ["", "### Per test session", ""]
+    for name, entry in comparison["session_table"].items():
+        out += [f"#### {name}", ""]
         out += _table(["Test session", "Held out", "Macro-F1 (seed mean)", "SD"],
                       [[r["session_id"], r["held_out"], _num(r["macro_f1"]), _num(r["sd"])]
                        for r in entry["sessions"]])
@@ -242,16 +278,16 @@ def summary_markdown(report):
                 f"{_num(sp['highest'])} ({sp['highest_session']}), spread {_num(sp['spread'])}.",
                 ""]
 
-    pooled = report["pooled_confusion"]
-    out += ["## Pooled confusion matrices (overview)", "", pooled["label"]]
+    pooled = comparison["pooled_confusion"]
+    out += ["### Pooled confusion matrices (overview)", "", pooled["label"]]
     for name, matrix in pooled["models"].items():
         out += ["", f"{name}:", ""]
         out += ["No fold gave a result."] if matrix is None else _confusion_lines(matrix)
 
-    out += ["", "## Rejected folds", ""]
-    if not report["rejected"]:
+    out += ["", "### Rejected folds", ""]
+    if not comparison["rejected"]:
         out += ["None."]
-    for r in report["rejected"]:
+    for r in comparison["rejected"]:
         out += [f"- {r['held_out']} held out: no result"]
         out += [f"  - check {f['check']}: {f['message']}" for f in r["failures"]]
-    return "\n".join(out) + "\n"
+    return out

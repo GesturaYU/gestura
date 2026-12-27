@@ -1,4 +1,4 @@
-"""GES-90: the comparison report and the command line, on synthetic sessions with fake
+"""GES-90, GES-105: the comparison report and the command line, on synthetic sessions with fake
 recognizers and stand-ins for gestura.dataset.version and gestura.models.fixed (no torch)."""
 import json
 import os
@@ -9,7 +9,8 @@ import pytest
 from compare_fakes import (Fake, add_session, constant_answer, install_fixed, install_version,
                            lookup, perfect_answer, session_json_path, version_sha256)
 from gestura.evaluation import report, splits
-from gestura.evaluation.compare import NOTE_NO_REFERENCE, compare, main
+from gestura.evaluation.compare import (NOTE_NO_REFERENCE, VALIDATION_ADDED, compare, compare_all,
+                                        main)
 from gestura.evaluation.report import (FIXED_NOTES, POOLED_LABEL, SETTINGS_PAGE, library_versions,
                                        pooled_confusion, report_dict, session_table,
                                        summary_markdown)
@@ -68,7 +69,7 @@ def test_report_dict_holds_the_versions_and_the_fold_scores(two, result, commit)
     root, ids, _ = two
     with open(session_json_path(root, ids["P1"]), encoding="utf-8") as f:
         schema_version = json.load(f)["schema_version"]
-    data = report_dict(result)
+    data = report_dict([result])
     json.dumps(data)  # JSON-ready
     assert data["dataset_version"] == "csi-test"
     assert data["content_sha256"] == version_sha256("csi-test")
@@ -78,8 +79,12 @@ def test_report_dict_holds_the_versions_and_the_fold_scores(two, result, commit)
     assert data["models"] == ["threshold", "cnn"]
     assert data["seeds"] == {"threshold": [0], "cnn": [0, 1, 2, 3, 4]}
     assert data["class_labels"] == LABELS
-    assert [f["held_out"] for f in data["folds"]] == ["P1", "P2"]
-    p1, p2 = data["folds"]
+    assert list(data["comparisons"]) == ["held_out_participant"]
+    part = data["comparisons"]["held_out_participant"]
+    assert [f["held_out"] for f in part["folds"]] == ["P1", "P2"]
+    p1, p2 = part["folds"]
+    assert p1["comparison"] == "held_out_participant"
+    assert p1["validation_ids"] == [] and p1["validation_use"] == "none"
     assert p1["train_ids"] == [ids["P2"]] and p1["test_ids"] == [ids["P1"]]
     # P1 fold: threshold right everywhere (1.0); cnn seeds 1.0 / 0.1, mean 0.64.
     assert p1["models"]["threshold"]["macro_f1"] == {"mean": 1.0, "sd": None, "n": 1}
@@ -102,7 +107,7 @@ def test_report_dict_holds_the_versions_and_the_fold_scores(two, result, commit)
                                                        [0, 0, 6, 4], [0, 0, 0, 10]]
     assert p2["skipped"] == {r: 0 for r in p2["skipped"]}
     assert p2["test_windows"] == {c: 2 for c in LABELS}
-    assert data["rejected"] == []
+    assert part["rejected"] == []
 
 
 def test_session_table_and_spread(two, result):
@@ -127,7 +132,7 @@ def test_session_table_and_spread(two, result):
 def test_pooled_confusion_is_labelled_as_an_overview(result):
     pooled = pooled_confusion(result)
     assert pooled["label"] == POOLED_LABEL
-    assert "not the official result" in POOLED_LABEL and "open question 5" in POOLED_LABEL
+    assert "not the official result" in POOLED_LABEL and "later work" in POOLED_LABEL
     # threshold: diagonal on P1's session, a no_gesture column on P2's.
     assert pooled["models"]["threshold"] == [[2, 0, 0, 2], [0, 2, 0, 2], [0, 0, 2, 2],
                                              [0, 0, 0, 4]]
@@ -138,15 +143,12 @@ def test_pooled_confusion_is_labelled_as_an_overview(result):
 
 def test_fixed_notes_are_always_written(result, commit):
     joined = " ".join(FIXED_NOTES)
-    for text in ("FR-25", "Sprint 6", "fixed in advance", SETTINGS_PAGE, "NFR-01", "NFR-02",
-                 "Section 8", "also changes the room", "FR-32", "held-out day",
-                 "held-out room", "open question 5"):
+    for text in ("FR-25", "Sprint 7", "added to its training sessions", "GES-98",
+                 "recorded deviation from Section 3", "fixed in advance", SETTINGS_PAGE,
+                 "not claimed as met", "includes the room difference", "FR-32"):
         assert text in joined
-    assert FIXED_NOTES[-1] == (
-        "Later work: confidence intervals (FR-32), the selection by validation macro-F1 (FR-25), "
-        "the held-out day and held-out room comparisons, and how folds are combined (open "
-        "question 5).")  # GES-90 criterion 3
-    data = report_dict(result)
+    assert FIXED_NOTES[-1].startswith("Later work: ")
+    data = report_dict([result])
     assert data["notes"] == list(FIXED_NOTES)
     summary = summary_markdown(data)
     assert all(note in summary for note in FIXED_NOTES)
@@ -154,9 +156,12 @@ def test_fixed_notes_are_always_written(result, commit):
 
 def test_comparison_notes_follow_the_fixed_notes(two, commit):
     root, _, answers = two
-    data = report_dict(compare(root, "csi-test", make=fake_make(answers), models=("cnn",)))
-    assert data["notes"] == list(FIXED_NOTES) + [NOTE_NO_REFERENCE]
-    assert all(f["differences"] == {} for f in data["folds"])
+    data = report_dict([compare(root, "csi-test", make=fake_make(answers), models=("cnn",))])
+    part = data["comparisons"]["held_out_participant"]
+    assert data["notes"] == list(FIXED_NOTES)
+    assert part["notes"] == [NOTE_NO_REFERENCE]
+    assert f"- {NOTE_NO_REFERENCE}" in summary_markdown(data)
+    assert all(f["differences"] == {} for f in part["folds"])
 
 
 def test_library_versions_without_torch(monkeypatch):
@@ -187,7 +192,7 @@ def test_python_and_platform_next_to_the_libraries(result, commit, monkeypatch):
     monkeypatch.setattr(report.metadata, "version", version)
     monkeypatch.setattr(report.platform, "python_version", lambda: "3.13.1")
     monkeypatch.setattr(report.platform, "platform", lambda: "Linux-6.8.0-x86_64-with-glibc2.39")
-    data = report_dict(result)
+    data = report_dict([result])
     assert data["libraries"] == installed
     assert data["python"] == "3.13.1"
     assert data["platform"] == "Linux-6.8.0-x86_64-with-glibc2.39"
@@ -197,14 +202,15 @@ def test_python_and_platform_next_to_the_libraries(result, commit, monkeypatch):
 
 def test_summary_has_the_same_tables(two, result, commit):
     _, ids, _ = two
-    summary = summary_markdown(report_dict(result))
+    summary = summary_markdown(report_dict([result]))
     summary.encode("ascii")  # pastes and prints anywhere
-    for text in ("# Recognizer comparison, held-out participant (GES-90)",
+    for text in ("# Recognizer comparison (GES-90)", "## Held-out participant",
+                 "- Validation sessions: none",
                  "- Dataset version: csi-test",
                  f"- Content SHA-256: {version_sha256('csi-test')}",
                  "- Code commit: abc123-dirty",
                  "- Models and seeds: threshold 0; cnn 0, 1, 2, 3, 4",
-                 "## Fold: P1 held out", "## Fold: P2 held out",
+                 "### Fold: P1 held out", "### Fold: P2 held out",
                  f"- Test sessions: {ids['P1']}",
                  "- Test windows left out: none",
                  "| threshold | 1 | 1.000 | - | 1.000 (push) | - |",
@@ -214,9 +220,9 @@ def test_summary_has_the_same_tables(two, result, commit):
                  "| no_gesture | 0 | 0 | 0 | 10 |",
                  f"| {ids['P2']} | P2 | 0.100 | - |",
                  f"Lowest 0.100 ({ids['P2']}), highest 1.000 ({ids['P1']}), spread 0.900.",
-                 "## Pooled confusion matrices (overview)", POOLED_LABEL,
+                 "### Pooled confusion matrices (overview)", POOLED_LABEL,
                  "| no_gesture | 0 | 0 | 0 | 20 |",
-                 "## Rejected folds", "None."):
+                 "### Rejected folds", "None."):
         assert text in summary, text
 
 
@@ -233,8 +239,9 @@ def recorded(tmp_path_factory):
 def test_rejected_folds_and_skipped_windows_in_the_report(recorded, commit):
     result = compare(recorded, "csi-test", make=lambda model, rate_hz, seed: Fake(constant_answer),
                      models=("threshold",))
-    data = report_dict(result)
-    (rejected,) = data["rejected"]
+    data = report_dict([result])
+    (rejected,) = data["comparisons"]["held_out_participant"]["rejected"]
+    assert rejected["comparison"] == "held_out_participant"
     assert rejected["held_out"] == "P2"
     assert rejected["failures"] == [{"check": 0,
                                      "message": "the fold is not usable: no training sessions"}]
@@ -251,33 +258,93 @@ def test_command_line_prints_the_summary_and_writes_the_json(two, tmp_path, monk
     root, ids, answers = two
     made = install_fixed(monkeypatch, {"threshold": answers["threshold"]})
     out = tmp_path / "comparison.json"
-    assert main([root, "--dataset-version", "synthetic-v1", "--models", "threshold,mantis",
-                 "--mantis-weights", "weights-folder", "--out", str(out)]) == 0
+    assert main([root, "--dataset-version", "synthetic-v1", "--comparison", "participant",
+                 "--models", "threshold,mantis", "--mantis-weights", "weights-folder",
+                 "--out", str(out)]) == 0
     assert made == [("threshold", 0, None), ("mantis", 0, "weights-folder")] * 2
     printed = capsys.readouterr().out
-    assert printed.startswith("# Recognizer comparison, held-out participant (GES-90)")
+    assert printed.startswith("# Recognizer comparison (GES-90)")
     assert f"saved {out}" in printed
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["dataset_version"] == "synthetic-v1"
     assert data["content_sha256"] == version_sha256("synthetic-v1")
     assert f"- Content SHA-256: {version_sha256('synthetic-v1')}" in printed
     assert data["models"] == ["threshold", "mantis"]
-    assert data["folds"][1]["differences"] == pytest.approx({"mantis": 0.0})
+    (part,) = data["comparisons"].values()
+    assert part["folds"][1]["differences"] == pytest.approx({"mantis": 0.0})
 
 
 def test_command_line_exit_1_when_a_fold_is_rejected(recorded, monkeypatch, capsys):
     install_fixed(monkeypatch)
-    assert main([recorded, "--dataset-version", "v", "--models", "threshold"]) == 1
+    assert main([recorded, "--dataset-version", "v", "--comparison", "participant",
+                 "--models", "threshold"]) == 1
     assert "- P2 held out: no result" in capsys.readouterr().out
 
 
-def test_command_line_exit_1_for_a_fold_with_validation_sessions(tmp_path, monkeypatch, capsys):
-    made = install_fixed(monkeypatch)
-    for i, participant in enumerate(("P1", "P2", "P3")):
-        add_session(tmp_path, participant, i, counts={"push": 1, "no_gesture": 1})
-    assert main([str(tmp_path), "--dataset-version", "v", "--models", "threshold"]) == 1
-    assert "FR-25" in capsys.readouterr().out
-    assert made == []
+@pytest.fixture(scope="module")
+def rooms(tmp_path_factory):
+    """P1, P2 and P3, each in an own room on three days, so that every comparison has a fold
+    with validation sessions. Returns (root, {(participant, day): session_id})."""
+    root = tmp_path_factory.mktemp("rooms")
+    ids = {(p, day): add_session(root, p, day, room=f"R{i}", hour=9 + i,
+                                 counts={"push": 1, "no_gesture": 1})
+           for i, p in enumerate(("P1", "P2", "P3"), start=1) for day in range(3)}
+    return str(root), ids
+
+
+def test_command_line_runs_the_three_comparisons_by_default_and_keeps_them_apart(
+        rooms, tmp_path, monkeypatch, capsys, commit):
+    root, ids = rooms
+    install_fixed(monkeypatch)
+    out = tmp_path / "comparison.json"
+    assert main([root, "--dataset-version", "v", "--models", "threshold",
+                 "--out", str(out)]) == 0
+    printed = capsys.readouterr().out
+    sections = [line for line in printed.splitlines() if line.startswith("## ")]
+    assert sections == ["## Notes", "## Metric definition", "## Held-out participant",
+                        "## Held-out day", "## Held-out room"]
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert list(data["comparisons"]) == ["held_out_participant", "held_out_day",
+                                         "held_out_room"]
+    assert [[f["held_out"] for f in c["folds"]] for c in data["comparisons"].values()] == [
+        ["P1", "P2", "P3"], ["R1 2026-12-03; R2 2026-12-03; R3 2026-12-03"],
+        ["R1", "R2", "R3"]]
+    for name, part in data["comparisons"].items():
+        assert all(f["comparison"] == name for f in part["folds"])
+        assert all(f["validation_use"] == VALIDATION_ADDED for f in part["folds"])
+    (day,) = data["comparisons"]["held_out_day"]["folds"]
+    assert sorted(day["validation_ids"]) == sorted(ids[p, 1] for p in ("P1", "P2", "P3"))
+    assert (f"- Validation sessions: {', '.join(day['validation_ids'])}; {VALIDATION_ADDED}"
+            in printed)
+
+
+@pytest.mark.parametrize("option, title", [("participant", "## Held-out participant"),
+                                           ("day", "## Held-out day"),
+                                           ("room", "## Held-out room")])
+def test_command_line_runs_one_comparison(rooms, monkeypatch, capsys, commit, option, title):
+    install_fixed(monkeypatch)
+    assert main([rooms[0], "--dataset-version", "v", "--comparison", option,
+                 "--models", "threshold"]) == 0
+    printed = capsys.readouterr().out
+    assert [line for line in printed.splitlines() if line.startswith("## Held-out")] == [title]
+
+
+def test_command_line_exit_1_when_one_of_the_comparisons_has_no_fold(tmp_path, monkeypatch,
+                                                                     capsys, commit):
+    install_fixed(monkeypatch)
+    for i, p in enumerate(("P1", "P2"), start=1):  # two rooms with one day each
+        add_session(tmp_path, p, i, room=f"R{i}", counts={"push": 1, "no_gesture": 1})
+    argv = [str(tmp_path), "--dataset-version", "v", "--models", "threshold"]
+    assert main(argv) == 1
+    assert "- no fold: no room with cued trials on two recording days" in capsys.readouterr().out
+    assert main(argv + ["--comparison", "room"]) == 0
+
+
+def test_command_line_refuses_an_unknown_comparison(two, monkeypatch):
+    install_fixed(monkeypatch)
+    with pytest.raises(SystemExit) as exc:
+        main([two[0], "--dataset-version", "v", "--comparison", "week"])
+    assert exc.value.code == 2
 
 
 def test_command_line_exit_2_without_mantis_weights(two, monkeypatch, capsys):
